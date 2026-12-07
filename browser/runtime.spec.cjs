@@ -55,7 +55,7 @@ test.beforeAll(async () => {
 });
 test.afterAll(() => stopCoordinator(child));
 
-async function openWorker(context, held = false) {
+async function openWorker(context, held = false, address = origin) {
   await context.addInitScript(hold => {
     const Native = window.Worker;
     const NativeSocket = window.WebSocket;
@@ -90,7 +90,7 @@ async function openWorker(context, held = false) {
     };
   }, held);
   const page = await context.newPage();
-  await page.goto(origin + "/worker");
+  await page.goto(address + "/worker");
   return page;
 }
 
@@ -281,7 +281,6 @@ test("browser rejects changed WebAssembly bytes", async ({browser, playwright}) 
     await context.route("**/kernels/*.wasm", async route => {
       const response = await route.fetch();
       const original = await response.body();
-      // Append a valid empty custom section. The module still compiles and has the same exports.
       const modified = Buffer.concat([original, Buffer.from([0, 1, 0])]);
       intercepted++;
       await route.fulfill({status: 200, contentType: "application/wasm", body: modified});
@@ -295,5 +294,64 @@ test("browser rejects changed WebAssembly bytes", async ({browser, playwright}) 
   } finally {
     await context.close();
     await api.dispose();
+  }
+});
+
+test("adaptive jobs stay local when small and sample a joined browser on larger work", async ({browser, playwright}) => {
+  test.skip(!wasmFile, "requires the generated WebAssembly module");
+  const adaptive = await startCoordinator(["--wasm-kernel", wasmFile, "--local-slots", "1", "--adaptive"]);
+  const api = await operatorAPI(playwright, adaptive.address);
+  const context = await browser.newContext();
+  try {
+    const page = await openWorker(context, false, adaptive.address);
+    await join(page);
+    const small = await submit(api);
+    await expect.poll(async () => (await (await api.get(small)).json()).state).toBe("SUCCEEDED");
+    const smallStatus = await (await api.get(small)).json();
+    expect(smallStatus.placement).toMatchObject({mode: "local", probes: 0});
+    expect(smallStatus.local_tiles).toBe(smallStatus.total);
+    expect(await page.evaluate(() => testGate.assignments.length)).toBe(0);
+
+    const sample = require("../examples/mandelbrot-wasm.json");
+    const big = await submit(api, sample);
+    await expect.poll(async () => (await (await api.get(big)).json()).state).toBe("SUCCEEDED");
+    const status = await (await api.get(big)).json();
+    expect(status.browser_tiles).toBeGreaterThan(0);
+    expect(status.local_tiles + status.browser_tiles).toBe(status.total);
+    expect(status.placement.probes).toBeLessThanOrEqual(4);
+    const png = await api.get(big + "/result");
+    expect(png.headers()["content-type"]).toBe("image/png");
+  } finally {
+    await context.close();
+    await api.dispose();
+    await stopCoordinator(adaptive.processHandle);
+  }
+});
+
+test("a browser wasm thread packs different sized tiles in lease order", async ({browser}) => {
+  test.skip(!wasmFile, "requires the generated WebAssembly module");
+  const context = await browser.newContext();
+  try {
+    const page = await openWorker(context);
+    await join(page);
+    const bytes = await page.evaluate(async () => {
+      const thread = new Worker("/wasm-kernel.js");
+      try {
+        const answer = new Promise((resolve, reject) => {
+          thread.onmessage = e => resolve(e.data);
+          thread.onerror = reject;
+        });
+        const params = {width: 3, height: 1, max_iter: 32, xmin: -1, xmax: 5, ymin: -1, ymax: 1,
+          x: 0, y: 0, w: 1, h: 1};
+        thread.postMessage({params, extraTiles: [{x: 1, y: 0, w: 2, h: 1}],
+          path: document.body.dataset.wasmPath, integrity: document.body.dataset.wasmIntegrity});
+        return Array.from(new Uint8Array((await answer).bytes));
+      } finally {
+        thread.terminate();
+      }
+    });
+    expect(bytes).toEqual([32, 0, 2, 0, 1, 0]);
+  } finally {
+    await context.close();
   }
 });
