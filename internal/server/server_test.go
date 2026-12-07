@@ -24,7 +24,7 @@ const sample = `{"kernel":"mandelbrot.v1","width":17,"height":19,"max_iter":32,"
 
 func testServer(t *testing.T) (*Server, string) {
 	t.Helper()
-	app, err := New(context.Background(), "operator", "worker", identity.Display{Name: "Alternate Display", CLI: "alternate"})
+	app, err := New(context.Background(), "operator", "worker", identity.Display{Name: "Alternate Display", CLI: "alternate"}, Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

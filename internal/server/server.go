@@ -11,13 +11,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"browsercompute.local/runtime/internal/engine"
 	"browsercompute.local/runtime/internal/identity"
 	"browsercompute.local/runtime/internal/protocol"
+	"browsercompute.local/runtime/internal/wasm"
 	"browsercompute.local/runtime/internal/web"
 	"browsercompute.local/runtime/internal/workload"
 )
+
+type Config struct {
+	Module     *wasm.Module
+	LocalSlots int
+}
 
 type Server struct {
 	ctx              context.Context
@@ -31,22 +38,45 @@ type Server struct {
 	mu               sync.Mutex
 	closing          bool
 	sockets          sync.WaitGroup
+	browserWasm      bool
+	wasmEnabled      bool
+	localDone        <-chan struct{}
 }
 
-func New(ctx context.Context, operator, worker string, display identity.Display) (*Server, error) {
+func New(ctx context.Context, operator, worker string, display identity.Display, cfg Config) (*Server, error) {
 	if len(operator) == 0 || len(worker) == 0 || len(operator) > 512 || len(worker) > 512 ||
 		strings.ContainsAny(operator+worker, " \t\r\n") || match(sha256.Sum256([]byte(operator)), worker) {
 		return nil, errors.New("credentials must be distinct, nonempty and at most 512 bytes without whitespace")
+	}
+	if cfg.LocalSlots < 0 || cfg.LocalSlots > 4 || (cfg.LocalSlots > 0 && cfg.Module == nil) {
+		return nil, errors.New("local execution requires a pinned WebAssembly module and 1–4 slots")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Server{
 		ctx: ctx, cancel: cancel, engine: engine.New(ctx, nil, nil), mux: http.NewServeMux(),
 		operator: sha256.Sum256([]byte(operator)), worker: sha256.Sum256([]byte(worker)),
 		unauthenticated: make(chan struct{}, 8), connections: make(chan struct{}, engine.MaxWorkers+8),
-		api: make(chan struct{}, 8),
+		api:         make(chan struct{}, 8),
+		wasmEnabled: cfg.Module != nil,
+		browserWasm: cfg.Module != nil && cfg.LocalSlots == 0,
 	}
-	s.mux.HandleFunc("GET /{$}", web.Page("operator.html", display))
-	s.mux.HandleFunc("GET /worker", web.Page("worker.html", display))
+	var asset web.KernelAsset
+	if s.browserWasm {
+		asset = web.KernelAsset{Path: "/kernels/" + cfg.Module.Digest() + ".wasm", Integrity: cfg.Module.Integrity()}
+		s.mux.HandleFunc("GET "+asset.Path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/wasm")
+			http.ServeContent(w, r, "mandelbrot.v2.wasm", time.Time{}, cfg.Module.Reader())
+		})
+		s.mux.Handle("GET /wasm-kernel.js", web.Assets())
+	}
+	if cfg.LocalSlots > 0 {
+		if err := s.startLocal(cfg.Module, cfg.LocalSlots); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
+	s.mux.HandleFunc("GET /{$}", web.Page("operator.html", display, web.KernelAsset{}))
+	s.mux.HandleFunc("GET /worker", web.Page("worker.html", display, asset))
 	for _, path := range []string{"/worker.js", "/kernel.js", "/operator.js", "/style.css"} {
 		s.mux.Handle("GET "+path, web.Assets())
 	}
@@ -67,6 +97,9 @@ func (s *Server) Close() {
 	s.cancel()
 	s.mu.Unlock()
 	s.sockets.Wait()
+	if s.localDone != nil {
+		<-s.localDone
+	}
 	<-s.engine.Done()
 }
 
@@ -75,7 +108,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	scripts := "'self'"
+	if s.browserWasm && r.URL.Path == "/wasm-kernel.js" {
+		scripts += " 'wasm-unsafe-eval'"
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src "+scripts+"; style-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -161,6 +198,10 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	in.XMin, in.XMax, in.YMin, in.YMax = *fields.XMin, *fields.XMax, *fields.YMin, *fields.YMax
 	if err := in.Validate(); err != nil {
 		problem(w, 400, err.Error())
+		return
+	}
+	if in.Kernel == workload.WasmKernel && !s.wasmEnabled {
+		problem(w, 400, "Mandelbrot WebAssembly is disabled on this coordinator")
 		return
 	}
 	v, err := s.engine.Submit(r.Context(), in)

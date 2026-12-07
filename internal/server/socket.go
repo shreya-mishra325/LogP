@@ -65,12 +65,23 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	}
 	var hello protocol.Hello
 	if protocol.Decode(frame.Payload, &hello) != nil || hello.Slots < 1 || hello.Slots > 4 ||
-		len(hello.Kernels) > 16 || !slices.Contains(hello.Kernels, workload.Kernel) ||
+		len(hello.Kernels) > 16 ||
 		len(hello.Token) > 512 || !match(s.worker, hello.Token) {
 		_ = sendFrame(ctx, conn, protocol.Out{V: protocol.Version, Type: "error", RequestID: frame.RequestID, Payload: diagnostic("invalid hello or worker credential")})
 		return
 	}
-	session, err := s.engine.Join(s.ctx, hello.Slots, frame.RequestID)
+	var compatible []string
+	if slices.Contains(hello.Kernels, workload.Kernel) {
+		compatible = append(compatible, workload.Kernel)
+	}
+	if s.browserWasm && slices.Contains(hello.Kernels, workload.WasmKernel) {
+		compatible = append(compatible, workload.WasmKernel)
+	}
+	if len(compatible) == 0 {
+		_ = sendFrame(ctx, conn, protocol.Out{V: protocol.Version, Type: "error", RequestID: frame.RequestID, Payload: diagnostic("no compatible kernel")})
+		return
+	}
+	session, err := s.engine.Join(s.ctx, hello.Slots, frame.RequestID, compatible...)
 	if err != nil {
 		_ = sendFrame(ctx, conn, protocol.Out{V: protocol.Version, Type: "error", RequestID: frame.RequestID, Payload: diagnostic("worker capacity unavailable")})
 		return

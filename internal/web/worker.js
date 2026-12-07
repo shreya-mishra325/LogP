@@ -1,5 +1,8 @@
 const el = id => document.getElementById(id);
-const kernel = "mandelbrot.v1";
+const jsKernel = "mandelbrot.v1";
+const wasmKernel = "mandelbrot.v2";
+const {wasmPath, wasmIntegrity} = document.body.dataset;
+const supportsWasm = typeof WebAssembly === "object" && !!wasmPath && !!wasmIntegrity;
 const slots = el("slots");
 for (let i = 1; i <= Math.min(4, navigator.hardwareConcurrency || 1); i++) {
   slots.add(new Option(String(i), String(i)));
@@ -80,13 +83,15 @@ function assign(p) {
   }
   const {job_id, task_id, lease_id} = p;
   const lease = {job_id, task_id, lease_id};
-  if (p.kernel !== kernel || p.kernel_version !== 1 || running.size >= session.limit || running.has(lease_id)) {
+  const wasm = p.kernel === wasmKernel && p.kernel_version === 2 && supportsWasm;
+  const js = p.kernel === jsKernel && p.kernel_version === 1;
+  if ((!wasm && !js) || running.size >= session.limit || running.has(lease_id)) {
     stop("Unexpected assignment.");
     return;
   }
   let thread;
   try {
-    thread = new Worker("/kernel.js");
+    thread = new Worker(wasm ? "/wasm-kernel.js" : "/kernel.js");
   } catch {
     send("task_error", {...lease, code: "worker", message: "Worker unavailable"});
     ready();
@@ -103,14 +108,25 @@ function assign(p) {
   const timeout = setTimeout(() => finish("task_error", {code: "deadline", message: "Task deadline reached"}), p.deadline_ms);
   running.set(lease_id, {thread, timeout});
   thread.onmessage = ({data}) => {
-    const data_b64 = btoa(String.fromCharCode(...new Uint8Array(data)));
+    if (running.get(lease_id)?.thread !== thread) return;
+    if (wasm && data.error) {
+      finish("task_error", {code: "kernel", message: "WebAssembly preparation or execution failed"});
+      return;
+    }
+    if (wasm && data.module) session.module = data.module;
+    const bytes = wasm ? data.bytes : data;
+    const data_b64 = btoa(String.fromCharCode(...new Uint8Array(bytes)));
     finish("result", {data_b64});
   };
   thread.onerror = event => {
     event.preventDefault();
     finish("task_error", {code: "kernel", message: "Kernel execution failed"});
   };
-  thread.postMessage(p.params);
+  try {
+    thread.postMessage(wasm ? {params: p.params, path: wasmPath, integrity: wasmIntegrity, module: session.module} : p.params);
+  } catch {
+    finish("task_error", {code: "worker", message: "Could not start the tile"});
+  }
   updateControls();
 }
 
@@ -137,7 +153,7 @@ el("join").onclick = () => {
   current.joinTimeout = setTimeout(() => stop("Join timed out."), 6000);
   socket.onopen = () => {
     if (session !== current) return;
-    send("hello", {worker_token: token, slots: current.limit, supported_kernels: [kernel]});
+    send("hello", {worker_token: token, slots: current.limit, supported_kernels: supportsWasm ? [jsKernel, wasmKernel] : [jsKernel]});
     token = "";
   };
   socket.onclose = () => {

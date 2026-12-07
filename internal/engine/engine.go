@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -63,10 +64,11 @@ type Session struct {
 
 type worker struct {
 	WorkerStatus
-	seen time.Time
-	free int
-	out  chan protocol.Out
-	done chan struct{}
+	kernels []string
+	seen    time.Time
+	free    int
+	out     chan protocol.Out
+	done    chan struct{}
 }
 
 type task struct {
@@ -286,8 +288,8 @@ func (e *Engine) Workers(ctx context.Context) ([]WorkerStatus, error) {
 	})
 }
 
-func (e *Engine) Join(ctx context.Context, slots int, requestID string) (Session, error) {
-	if slots < 1 || slots > 4 {
+func (e *Engine) Join(ctx context.Context, slots int, requestID string, kernels ...string) (Session, error) {
+	if slots < 1 || slots > 4 || len(kernels) == 0 {
 		return Session{}, ErrCapacity
 	}
 	return call(ctx, e, func(s *state) (Session, error) {
@@ -296,7 +298,7 @@ func (e *Engine) Join(ctx context.Context, slots int, requestID string) (Session
 		}
 		w := &worker{
 			WorkerStatus: WorkerStatus{ID: s.id(), Slots: slots, State: "idle"},
-			seen:         s.now, out: make(chan protocol.Out, outboundSize), done: make(chan struct{}),
+			kernels:      slices.Clone(kernels), seen: s.now, out: make(chan protocol.Out, outboundSize), done: make(chan struct{}),
 		}
 		s.workers = append(s.workers, w)
 		s.send(w, "welcome", requestID, protocol.Welcome{
@@ -307,7 +309,7 @@ func (e *Engine) Join(ctx context.Context, slots int, requestID string) (Session
 	})
 }
 
-// Updates are serialized per connection. Result data belongs to the engine after Update.
+// Updates are serialized per connection. Result data belongs to the engine after update
 type Update struct {
 	Type, RequestID string
 	Slots           int
@@ -477,8 +479,13 @@ func (s *state) dispatch() {
 			continue
 		default:
 		}
-		for w.free > 0 && w.Active < w.Slots && s.active != nil && len(s.active.ready) > 0 {
+		for w.free > 0 && w.Active < w.Slots && s.active != nil &&
+			len(s.active.ready) > 0 && slices.Contains(w.kernels, s.active.Input.Kernel) {
 			j := s.active
+			version := 1
+			if j.Input.Kernel == workload.WasmKernel {
+				version = 2
+			}
 			i := j.ready[0]
 			j.ready = j.ready[1:]
 			t := &j.tasks[i]
@@ -493,7 +500,7 @@ func (s *state) dispatch() {
 			w.Active++
 			w.free--
 			if !s.send(w, "assign", "", protocol.Assignment{
-				Lease: l.Lease, Attempt: t.attempt, Kernel: workload.Kernel, KernelVersion: 1,
+				Lease: l.Lease, Attempt: t.attempt, Kernel: j.Input.Kernel, KernelVersion: version,
 				Params: workload.Params{Input: j.Input, Rect: t.rect}, Deadline: window.Milliseconds(),
 			}) {
 				break

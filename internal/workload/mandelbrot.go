@@ -10,7 +10,10 @@ import (
 	"math"
 )
 
-const Kernel = "mandelbrot.v1"
+const (
+	Kernel     = "mandelbrot.v1"
+	WasmKernel = "mandelbrot.v2"
+)
 
 type Input struct {
 	Kernel   string  `json:"kernel"`
@@ -42,7 +45,7 @@ type Tile struct {
 }
 
 func (in Input) Validate() error {
-	if in.Kernel != Kernel || in.Width < 1 || in.Width > 2048 || in.Height < 1 || in.Height > 2048 ||
+	if (in.Kernel != Kernel && in.Kernel != WasmKernel) || in.Width < 1 || in.Width > 2048 || in.Height < 1 || in.Height > 2048 ||
 		in.MaxIter < 1 || in.MaxIter > 2048 || in.TileSize < 16 || in.TileSize > 64 {
 		return errors.New("unsupported kernel, dimensions, iterations or tile size")
 	}

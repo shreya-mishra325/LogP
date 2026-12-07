@@ -20,6 +20,7 @@ import (
 
 	"browsercompute.local/runtime/internal/identity"
 	"browsercompute.local/runtime/internal/server"
+	"browsercompute.local/runtime/internal/wasm"
 )
 
 const (
@@ -53,10 +54,13 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 		fmt.Fprintf(errOut, "%s · Usage: %s %s [flags]\n", d.Name, d.CLI, cmd)
 		flags.PrintDefaults()
 	}
-	var listen, address, file, job, destination string
+	var listen, address, file, job, destination, kernelFile string
+	var localSlots int
 	switch cmd {
 	case "serve":
 		flags.StringVar(&listen, "listen", defaultListen, "coordinator bind address")
+		flags.StringVar(&kernelFile, "wasm-kernel", "", "path to the pinned Mandelbrot WebAssembly module")
+		flags.IntVar(&localSlots, "local-slots", 0, "run WebAssembly jobs on 1–4 coordinator slots (0 uses browser workers)")
 	case "submit", "status", "result", "cancel":
 		flags.StringVar(&address, "server", "http://"+defaultListen, "trusted coordinator origin")
 		if cmd == "submit" {
@@ -80,7 +84,15 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 		return errors.New("unexpected positional arguments")
 	}
 	if cmd == "serve" {
-		return serve(ctx, listen, out, errOut, d)
+		cfg := server.Config{LocalSlots: localSlots}
+		if kernelFile != "" {
+			module, err := wasm.Load(kernelFile)
+			if err != nil {
+				return fmt.Errorf("load WebAssembly kernel: %w", err)
+			}
+			cfg.Module = module
+		}
+		return serve(ctx, listen, out, errOut, d, cfg)
 	}
 	return request(ctx, cmd, address, file, job, destination, out)
 }
@@ -94,7 +106,7 @@ func credential(key string) (string, bool) {
 	return hex.EncodeToString(data[:]), true
 }
 
-func serve(ctx context.Context, address string, out, errOut io.Writer, display identity.Display) error {
+func serve(ctx context.Context, address string, out, errOut io.Writer, display identity.Display, cfg server.Config) error {
 	operator, newOperator := credential(operatorEnv)
 	worker, newWorker := credential(workerEnv)
 	if newOperator || newWorker {
@@ -103,7 +115,7 @@ func serve(ctx context.Context, address string, out, errOut io.Writer, display i
 			return errors.New("generated credentials require an interactive terminal; set both credential environment variables for unattended use")
 		}
 	}
-	app, err := server.New(ctx, operator, worker, display)
+	app, err := server.New(ctx, operator, worker, display, cfg)
 	if err != nil {
 		return err
 	}

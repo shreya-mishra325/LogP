@@ -52,7 +52,7 @@ func (f *fixture) take(s Session, kind string) any {
 
 func (f *fixture) join() Session {
 	f.t.Helper()
-	s, err := f.e.Join(f.ctx, 1, "")
+	s, err := f.e.Join(f.ctx, 1, "", workload.Kernel)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestCapsAndBackpressure(t *testing.T) {
 	for range MaxWorkers - 1 {
 		f.join()
 	}
-	if _, err := f.e.Join(f.ctx, 1, ""); !errors.Is(err, ErrCapacity) {
+	if _, err := f.e.Join(f.ctx, 1, "", workload.Kernel); !errors.Is(err, ErrCapacity) {
 		t.Fatal(err)
 	}
 	l := protocol.Lease{JobID: "x", TaskID: "0", LeaseID: "y"}
@@ -236,5 +236,29 @@ func TestHeartbeatTimeoutAndJobCount(t *testing.T) {
 	}
 	if _, err := f.e.Submit(f.ctx, input()); !errors.Is(err, ErrCapacity) {
 		t.Fatal(err)
+	}
+}
+
+func TestDispatchRequiresMatchingKernel(t *testing.T) {
+	f := setup(t)
+	js := f.join()
+	f.send(js, Update{Type: "ready", Slots: 1})
+	in := input()
+	in.Kernel = workload.WasmKernel
+	j, err := f.e.Submit(f.ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := f.e.Status(f.ctx, j.ID); err != nil || v.State != "QUEUED" {
+		t.Fatalf("incompatible worker received work: %+v %v", v, err)
+	}
+	w, err := f.e.Join(f.ctx, 1, "", workload.WasmKernel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.take(w, "welcome")
+	l := f.assign(w)
+	if l.JobID != j.ID || l.Kernel != workload.WasmKernel || l.KernelVersion != 2 {
+		t.Fatal(l)
 	}
 }
