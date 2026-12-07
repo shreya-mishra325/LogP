@@ -81,7 +81,7 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 		_ = sendFrame(ctx, conn, protocol.Out{V: protocol.Version, Type: "error", RequestID: frame.RequestID, Payload: diagnostic("no compatible kernel")})
 		return
 	}
-	session, err := s.engine.Join(s.ctx, hello.Slots, frame.RequestID, compatible...)
+	session, err := s.engine.Join(s.ctx, hello.Slots, frame.RequestID, engine.WorkerOptions{BatchTiles: hello.BatchTiles}, compatible...)
 	if err != nil {
 		_ = sendFrame(ctx, conn, protocol.Out{V: protocol.Version, Type: "error", RequestID: frame.RequestID, Payload: diagnostic("worker capacity unavailable")})
 		return
@@ -178,8 +178,8 @@ func update(f protocol.Frame) (engine.Update, error) {
 		var p protocol.Result
 		if protocol.Decode(f.Payload, &p) == nil && p.Lease.Valid() && p.Data != nil {
 			u.Lease = p.Lease
-			if len(*p.Data) <= base64.StdEncoding.EncodedLen(2*64*64) {
-				if b, err := base64.StdEncoding.Strict().DecodeString(*p.Data); err == nil {
+			if len(*p.Data) <= base64.StdEncoding.EncodedLen(protocol.TilesBytesLimit) {
+				if b, err := base64.StdEncoding.Strict().DecodeString(*p.Data); err == nil && len(b) <= protocol.TilesBytesLimit {
 					u.Data = b
 				}
 			}

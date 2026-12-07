@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"slices"
@@ -34,21 +35,28 @@ var (
 )
 
 type Status struct {
-	ID       string         `json:"id"`
-	State    string         `json:"state"`
-	Input    workload.Input `json:"input"`
-	Total    int            `json:"total"`
-	Accepted int            `json:"accepted"`
-	Retries  int            `json:"retries"`
-	Elapsed  int64          `json:"elapsed_ms"`
-	Reason   string         `json:"reason,omitempty"`
+	ID           string         `json:"id"`
+	State        string         `json:"state"`
+	Input        workload.Input `json:"input"`
+	Total        int            `json:"total"`
+	Accepted     int            `json:"accepted"`
+	Retries      int            `json:"retries"`
+	Elapsed      int64          `json:"elapsed_ms"`
+	Reason       string         `json:"reason,omitempty"`
+	Placement    *Placement     `json:"placement,omitempty"`
+	LocalTiles   int            `json:"local_tiles,omitempty"`
+	BrowserTiles int            `json:"browser_tiles,omitempty"`
 }
 
 type WorkerStatus struct {
-	ID     string `json:"session_id"`
-	State  string `json:"state"`
-	Slots  int    `json:"slots"`
-	Active int    `json:"active"`
+	ID      string  `json:"session_id"`
+	State   string  `json:"state"`
+	Slots   int     `json:"slots"`
+	Active  int     `json:"active"`
+	Local   bool    `json:"local,omitempty"`
+	Samples int     `json:"wasm_samples,omitempty"`
+	ColdMS  float64 `json:"wasm_first_assignment_ms,omitempty"`
+	Rate    float64 `json:"wasm_work_per_second,omitempty"`
 }
 
 type Page struct {
@@ -64,11 +72,13 @@ type Session struct {
 
 type worker struct {
 	WorkerStatus
-	kernels []string
-	seen    time.Time
-	free    int
-	out     chan protocol.Out
-	done    chan struct{}
+	kernels   []string
+	batch     bool
+	readySeen bool
+	seen      time.Time
+	free      int
+	out       chan protocol.Out
+	done      chan struct{}
 }
 
 type task struct {
@@ -78,9 +88,10 @@ type task struct {
 
 type lease struct {
 	protocol.Lease
-	owner *worker
-	task  *task
-	until time.Time
+	owner       *worker
+	indices     []int
+	sent, until time.Time
+	work        float64
 }
 
 type job struct {
@@ -90,6 +101,11 @@ type job struct {
 	tasks                    []task
 	ready                    []int
 	tiles                    []workload.Tile
+	pendingPixels            int
+	acceptedPixels           int
+	acceptedWork             float64
+	probed                   map[string]int
+	probeCount               int
 }
 
 type state struct {
@@ -101,6 +117,7 @@ type state struct {
 	active  *job
 	live    map[string]*lease
 	bytes   int
+	policy  Policy
 }
 
 type Engine struct {
@@ -108,7 +125,7 @@ type Engine struct {
 	done     chan struct{}
 }
 
-func New(ctx context.Context, clock func() time.Time, id func() string) *Engine {
+func New(ctx context.Context, clock func() time.Time, id func() string, policy Policy) *Engine {
 	if clock == nil {
 		clock = time.Now
 	}
@@ -121,7 +138,7 @@ func New(ctx context.Context, clock func() time.Time, id func() string) *Engine 
 	}
 	e := &Engine{make(chan func(*state), 64), make(chan struct{})}
 	go func() {
-		s := &state{id: id, jobs: make(map[string]*job), live: make(map[string]*lease)}
+		s := &state{id: id, policy: policy, jobs: make(map[string]*job), live: make(map[string]*lease)}
 		tick := time.NewTicker(100 * time.Millisecond)
 		defer tick.Stop()
 		defer close(e.done)
@@ -197,7 +214,7 @@ func (e *Engine) Submit(ctx context.Context, in workload.Input) (Status, error) 
 		}
 		j := &job{
 			Status:  Status{ID: s.id(), State: "QUEUED", Input: in, Total: len(rects)},
-			created: s.now, deadline: s.now.Add(jobTimeout), bytes: size,
+			created: s.now, deadline: s.now.Add(jobTimeout), bytes: size, pendingPixels: in.Width * in.Height,
 			tasks: make([]task, len(rects)), ready: make([]int, len(rects)),
 		}
 		for i, r := range rects {
@@ -206,6 +223,10 @@ func (e *Engine) Submit(ctx context.Context, in workload.Input) (Status, error) 
 		}
 		s.bytes += size
 		s.jobs[j.ID], s.active = j, j
+		if s.adaptive(j) {
+			j.probed = make(map[string]int)
+			s.plan(j)
+		}
 		return j.Status, nil
 	})
 }
@@ -288,7 +309,11 @@ func (e *Engine) Workers(ctx context.Context) ([]WorkerStatus, error) {
 	})
 }
 
-func (e *Engine) Join(ctx context.Context, slots int, requestID string, kernels ...string) (Session, error) {
+type WorkerOptions struct {
+	Local, BatchTiles bool
+}
+
+func (e *Engine) Join(ctx context.Context, slots int, requestID string, options WorkerOptions, kernels ...string) (Session, error) {
 	if slots < 1 || slots > 4 || len(kernels) == 0 {
 		return Session{}, ErrCapacity
 	}
@@ -297,7 +322,8 @@ func (e *Engine) Join(ctx context.Context, slots int, requestID string, kernels 
 			return Session{}, ErrCapacity
 		}
 		w := &worker{
-			WorkerStatus: WorkerStatus{ID: s.id(), Slots: slots, State: "idle"},
+			WorkerStatus: WorkerStatus{ID: s.id(), Slots: slots, State: "idle", Local: options.Local},
+			batch:        options.BatchTiles,
 			kernels:      slices.Clone(kernels), seen: s.now, out: make(chan protocol.Out, outboundSize), done: make(chan struct{}),
 		}
 		s.workers = append(s.workers, w)
@@ -309,7 +335,6 @@ func (e *Engine) Join(ctx context.Context, slots int, requestID string, kernels 
 	})
 }
 
-// Updates are serialized per connection. Result data belongs to the engine after update
 type Update struct {
 	Type, RequestID string
 	Slots           int
@@ -336,6 +361,7 @@ func (s *state) update(w *worker, u Update) error {
 	case "ready":
 		if w.State != "paused" {
 			w.free = max(0, min(u.Slots, w.Slots-w.Active))
+			w.readySeen = w.readySeen || u.Slots > 0
 		}
 	case "pause":
 		w.State, w.free = "paused", 0
@@ -348,15 +374,24 @@ func (s *state) update(w *worker, u Update) error {
 		l := s.live[u.Lease.LeaseID]
 		disposition := "stale"
 		if l != nil && l.owner == w && l.Lease == u.Lease {
-			if u.Type == "task_error" || !workload.ValidTile(l.task.rect, u.Data, s.active.Input.MaxIter) {
+			j := s.active
+			tiles, valid := j.resultTiles(l, u.Data)
+			if u.Type == "task_error" || !valid {
 				disposition = "invalid"
 				s.retry(l, "invalid result or worker error")
 			} else {
 				disposition = "accepted"
 				s.release(l)
-				j := s.active
-				j.tiles = append(j.tiles, workload.Tile{Rect: l.task.rect, Data: u.Data})
-				j.Accepted++
+				j.tiles = append(j.tiles, tiles...)
+				j.Accepted += len(tiles)
+				if s.adaptive(j) {
+					s.observe(j, l, u.Data)
+					if w.Local {
+						j.LocalTiles += len(tiles)
+					} else {
+						j.BrowserTiles += len(tiles)
+					}
+				}
 				if j.Accepted == j.Total {
 					s.finish("SUCCEEDED", "")
 				}
@@ -389,15 +424,64 @@ func (s *state) release(l *lease) {
 	l.owner.Active--
 }
 
+func (j *job) resultTiles(l *lease, data []byte) ([]workload.Tile, bool) {
+	var tiles []workload.Tile
+	for _, i := range l.indices {
+		r := j.tasks[i].rect
+		n := 2 * r.W * r.H
+		if len(data) < n || !workload.ValidTile(r, data[:n], j.Input.MaxIter) {
+			return nil, false
+		}
+		tiles = append(tiles, workload.Tile{Rect: r, Data: data[:n:n]})
+		data = data[n:]
+	}
+	return tiles, len(data) == 0
+}
+
+func (s *state) observe(j *job, l *lease, data []byte) {
+	pixels := len(data) / 2
+	work := float64(pixels)
+	for i := 0; i < len(data); i += 2 {
+		work += float64(binary.LittleEndian.Uint16(data[i:]))
+	}
+	j.acceptedPixels += pixels
+	j.acceptedWork += work
+	w := l.owner
+	elapsed := max(s.now.Sub(l.sent), time.Microsecond)
+	rate := work / elapsed.Seconds()
+	switch w.Samples {
+	case 0:
+		w.Rate = rate
+		if !w.Local {
+			w.ColdMS = elapsed.Seconds() * 1000
+		}
+	case 1:
+		if !w.Local {
+			w.Rate = rate
+			break
+		}
+		fallthrough
+	default:
+		w.Rate = 0.8*w.Rate + 0.2*rate
+	}
+	w.Samples++
+}
+
 func (s *state) retry(l *lease, reason string) {
 	s.release(l)
-	if l.task.attempt >= maxAttempts {
-		s.finish("FAILED", "attempt limit reached: "+reason)
-		return
+	j := s.active
+	for _, i := range l.indices {
+		if j.tasks[i].attempt >= maxAttempts {
+			s.finish("FAILED", "attempt limit reached: "+reason)
+			return
+		}
 	}
-	i, _ := strconv.Atoi(l.TaskID)
-	s.active.ready = append(s.active.ready, i)
-	s.active.Retries++
+	for _, i := range l.indices {
+		r := j.tasks[i].rect
+		j.pendingPixels += r.W * r.H
+		j.ready = append(j.ready, i)
+		j.Retries++
+	}
 }
 
 func (s *state) revoke(w *worker, reason string, notify bool) {
@@ -423,7 +507,7 @@ func (s *state) drop(w *worker) {
 		if len(s.lost) == MaxWorkers {
 			s.lost = s.lost[1:]
 		}
-		s.lost = append(s.lost, WorkerStatus{ID: w.ID, State: "lost", Slots: w.Slots})
+		s.lost = append(s.lost, WorkerStatus{ID: w.ID, State: "lost", Slots: w.Slots, Local: w.Local})
 		return
 	}
 }
@@ -433,7 +517,6 @@ func (s *state) finish(status, reason string) {
 	j.State, j.Reason, j.ended = status, reason, s.now
 	j.ready, j.tasks = nil, nil
 	s.active = nil
-	// Remove all leases before notifying any connection that might back up.
 	var revoked []*lease
 	for _, l := range s.live {
 		s.release(l)
@@ -472,39 +555,79 @@ func (s *state) expire() {
 }
 
 func (s *state) dispatch() {
-	// Snapshot because a full outbound queue can evict a worker.
+	j := s.active
+	if j == nil || len(j.ready) == 0 {
+		return
+	}
+	if s.adaptive(j) {
+		s.plan(j)
+	}
 	for _, w := range append([]*worker(nil), s.workers...) {
 		select {
 		case <-w.done:
 			continue
 		default:
 		}
-		for w.free > 0 && w.Active < w.Slots && s.active != nil &&
-			len(s.active.ready) > 0 && slices.Contains(w.kernels, s.active.Input.Kernel) {
-			j := s.active
-			version := 1
-			if j.Input.Kernel == workload.WasmKernel {
-				version = 2
+		for w.free > 0 && w.Active < w.Slots && s.active == j && len(j.ready) > 0 &&
+			slices.Contains(w.kernels, j.Input.Kernel) {
+			probe := false
+			if s.adaptive(j) && !w.Local {
+				probe = w.Samples < 2 && w.Active == 0 && len(j.ready) >= probeMinTiles &&
+					j.probeCount < maxProbes && j.probed[w.ID] < 2 && j.Placement.Mode != "browser"
+				if !probe && (j.Placement.Mode == "local" || w.Samples < 2 && j.Placement.Mode == "hybrid") {
+					break
+				}
 			}
-			i := j.ready[0]
-			j.ready = j.ready[1:]
-			t := &j.tasks[i]
-			t.attempt++
-			window := min(taskTimeout, j.deadline.Sub(s.now))
-			l := &lease{
-				Lease: protocol.Lease{JobID: j.ID, TaskID: strconv.Itoa(i), LeaseID: s.id()},
-				owner: w, task: t, until: s.now.Add(window),
+			if probe {
+				index := len(j.ready) / 4
+				if w.Samples > 0 {
+					index = len(j.ready) / 2
+				}
+				j.ready[0], j.ready[index] = j.ready[index], j.ready[0]
+				j.probed[w.ID]++
+				j.probeCount++
+				p := *j.Placement
+				p.Probes = j.probeCount
+				j.Placement = &p
 			}
-			s.live[l.LeaseID] = l
-			j.State = "RUNNING"
-			w.Active++
-			w.free--
-			if !s.send(w, "assign", "", protocol.Assignment{
-				Lease: l.Lease, Attempt: t.attempt, Kernel: j.Input.Kernel, KernelVersion: version,
-				Params: workload.Params{Input: j.Input, Rect: t.rect}, Deadline: window.Milliseconds(),
-			}) {
+			if !s.assign(j, w) || probe {
 				break
 			}
 		}
 	}
+}
+
+func (s *state) assign(j *job, w *worker) bool {
+	total := s.batchSize(j, w)
+	indices := j.ready[:total:total]
+	j.ready = j.ready[total:]
+	first := &j.tasks[indices[0]]
+	version := 1
+	if j.Input.Kernel == workload.WasmKernel {
+		version = 2
+	}
+	var extra []workload.Rect
+	var pixels int
+	for index, i := range indices {
+		t := &j.tasks[i]
+		t.attempt++
+		pixels += t.rect.W * t.rect.H
+		if index > 0 {
+			extra = append(extra, t.rect)
+		}
+	}
+	j.pendingPixels -= pixels
+	window := min(taskTimeout, j.deadline.Sub(s.now))
+	l := &lease{
+		Lease: protocol.Lease{JobID: j.ID, TaskID: strconv.Itoa(indices[0]), LeaseID: s.id()},
+		owner: w, indices: indices, sent: s.now, until: s.now.Add(window), work: j.work(pixels),
+	}
+	s.live[l.LeaseID] = l
+	j.State = "RUNNING"
+	w.Active++
+	w.free--
+	return s.send(w, "assign", "", protocol.Assignment{
+		Lease: l.Lease, Attempt: first.attempt, Kernel: j.Input.Kernel, KernelVersion: version,
+		Params: workload.Params{Input: j.Input, Rect: first.rect}, ExtraTiles: extra, Deadline: window.Milliseconds(),
+	})
 }

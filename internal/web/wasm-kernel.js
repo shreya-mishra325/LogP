@@ -7,7 +7,7 @@ function encode(p, memory, ptr) {
   [p.xmin, p.xmax, p.ymin, p.ymax].forEach((value, i) => input.setFloat64(32 + i * 8, value, true));
 }
 
-self.onmessage = async ({data: {params, path, integrity, module}}) => {
+self.onmessage = async ({data: {params, extraTiles = [], path, integrity, module}}) => {
   try {
     let compiled = module;
     if (!compiled) {
@@ -18,16 +18,24 @@ self.onmessage = async ({data: {params, path, integrity, module}}) => {
     }
     const {exports} = await WebAssembly.instantiate(compiled);
     const {memory, alloc, dealloc, run} = exports;
-    const size = 2 * params.w * params.h;
+    const tiles = [params, ...extraTiles];
+    if (tiles.length > 8) throw new Error("Too many tiles");
+    const bytes = new Uint8Array(tiles.reduce((total, tile) => total + 2 * tile.w * tile.h, 0));
+    let offset = 0;
     const inputPtr = alloc(inputSize);
-    const outputPtr = alloc(size);
-    if (!inputPtr || !outputPtr) throw new Error("Could not allocate tile memory");
-    encode(params, memory, inputPtr);
-    if (run(inputPtr, inputSize, outputPtr, size) !== size) throw new Error("Invalid tile length");
-    const bytes = memory.buffer.slice(outputPtr, outputPtr + size);
-    dealloc(outputPtr, size);
+    if (!inputPtr) throw new Error("Could not allocate tile input");
+    for (const tile of tiles) {
+      const size = 2 * tile.w * tile.h;
+      const outputPtr = alloc(size);
+      if (!outputPtr) throw new Error("Could not allocate tile output");
+      encode({...params, ...tile}, memory, inputPtr);
+      if (run(inputPtr, inputSize, outputPtr, size) !== size) throw new Error("Invalid tile length");
+      bytes.set(new Uint8Array(memory.buffer, outputPtr, size), offset);
+      offset += size;
+      dealloc(outputPtr, size);
+    }
     dealloc(inputPtr, inputSize);
-    self.postMessage({bytes, module: module ? undefined : compiled}, [bytes]);
+    self.postMessage({bytes: bytes.buffer, module: module ? undefined : compiled}, [bytes.buffer]);
   } catch {
     self.postMessage({error: true});
   }

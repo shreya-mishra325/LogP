@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 type Config struct {
 	Module     *wasm.Module
 	LocalSlots int
+	Policy     engine.Policy
 }
 
 type Server struct {
@@ -39,6 +41,7 @@ type Server struct {
 	closing          bool
 	sockets          sync.WaitGroup
 	browserWasm      bool
+	adaptive         bool
 	wasmEnabled      bool
 	localDone        <-chan struct{}
 }
@@ -51,18 +54,22 @@ func New(ctx context.Context, operator, worker string, display identity.Display,
 	if cfg.LocalSlots < 0 || cfg.LocalSlots > 4 || (cfg.LocalSlots > 0 && cfg.Module == nil) {
 		return nil, errors.New("local execution requires a pinned WebAssembly module and 1–4 slots")
 	}
+	if cfg.Policy.Adaptive && (cfg.LocalSlots == 0 || math.IsNaN(cfg.Policy.Margin) || cfg.Policy.Margin < 0 || cfg.Policy.Margin >= 1) {
+		return nil, errors.New("adaptive execution requires local slots and a hybrid margin in [0, 1)")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Server{
-		ctx: ctx, cancel: cancel, engine: engine.New(ctx, nil, nil), mux: http.NewServeMux(),
+		ctx: ctx, cancel: cancel, engine: engine.New(ctx, nil, nil, cfg.Policy), mux: http.NewServeMux(),
 		operator: sha256.Sum256([]byte(operator)), worker: sha256.Sum256([]byte(worker)),
 		unauthenticated: make(chan struct{}, 8), connections: make(chan struct{}, engine.MaxWorkers+8),
 		api:         make(chan struct{}, 8),
 		wasmEnabled: cfg.Module != nil,
-		browserWasm: cfg.Module != nil && cfg.LocalSlots == 0,
+		browserWasm: cfg.Module != nil && (cfg.LocalSlots == 0 || cfg.Policy.Adaptive),
+		adaptive:    cfg.Policy.Adaptive,
 	}
 	var asset web.KernelAsset
 	if s.browserWasm {
-		asset = web.KernelAsset{Path: "/kernels/" + cfg.Module.Digest() + ".wasm", Integrity: cfg.Module.Integrity()}
+		asset = web.KernelAsset{Path: "/kernels/" + cfg.Module.Digest() + ".wasm", Integrity: cfg.Module.Integrity(), BatchTiles: s.adaptive}
 		s.mux.HandleFunc("GET "+asset.Path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/wasm")
 			http.ServeContent(w, r, "mandelbrot.v2.wasm", time.Time{}, cfg.Module.Reader())
@@ -182,7 +189,6 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in workload.Input
-	// Pointers detect missing or null coordinates, including valid zero.
 	var fields struct {
 		workload.Input
 		XMin *float64 `json:"xmin"`

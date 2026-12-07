@@ -11,7 +11,6 @@ import (
 	"github.com/tetratelabs/wazero/api"
 )
 
-// Executor owns one compiled module and creates an isolated instance per attempt.
 type Executor struct {
 	runtime  wazero.Runtime
 	compiled wazero.CompiledModule
@@ -43,7 +42,6 @@ func (e *Executor) Render(ctx context.Context, p workload.Params) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	// Closing the instance also releases both arena allocations on every error path.
 	defer instance.Close(context.Background())
 	mem := instance.Memory()
 	if mem == nil {

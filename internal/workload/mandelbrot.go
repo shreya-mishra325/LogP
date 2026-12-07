@@ -50,7 +50,6 @@ func (in Input) Validate() error {
 		return errors.New("unsupported kernel, dimensions, iterations or tile size")
 	}
 	dx, dy := in.XMax-in.XMin, in.YMax-in.YMin
-	// Multiplication precedes division in the pixel mapping.
 	if !(dx > 0 && dy > 0) || math.IsInf(dx*float64(in.Width), 0) || math.IsInf(dy*float64(in.Height), 0) {
 		return errors.New("coordinate ranges must be finite and ordered")
 	}

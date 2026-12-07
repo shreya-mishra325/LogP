@@ -21,10 +21,15 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupPolicy(t, Policy{})
+}
+
+func setupPolicy(t *testing.T, policy Policy) *fixture {
+	t.Helper()
 	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	f := &fixture{t: t, ctx: ctx}
 	n := 0
-	f.e = New(ctx, func() time.Time { return time.Unix(100, f.now.Load()) }, func() string { n++; return strconv.Itoa(n) })
+	f.e = New(ctx, func() time.Time { return time.Unix(100, f.now.Load()) }, func() string { n++; return strconv.Itoa(n) }, policy)
 	t.Cleanup(func() { stop(); <-f.e.Done() })
 	return f
 }
@@ -52,7 +57,7 @@ func (f *fixture) take(s Session, kind string) any {
 
 func (f *fixture) join() Session {
 	f.t.Helper()
-	s, err := f.e.Join(f.ctx, 1, "", workload.Kernel)
+	s, err := f.e.Join(f.ctx, 1, "", WorkerOptions{}, workload.Kernel)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -179,7 +184,7 @@ func TestCapsAndBackpressure(t *testing.T) {
 	for range MaxWorkers - 1 {
 		f.join()
 	}
-	if _, err := f.e.Join(f.ctx, 1, "", workload.Kernel); !errors.Is(err, ErrCapacity) {
+	if _, err := f.e.Join(f.ctx, 1, "", WorkerOptions{}, workload.Kernel); !errors.Is(err, ErrCapacity) {
 		t.Fatal(err)
 	}
 	l := protocol.Lease{JobID: "x", TaskID: "0", LeaseID: "y"}
@@ -252,7 +257,7 @@ func TestDispatchRequiresMatchingKernel(t *testing.T) {
 	if v, err := f.e.Status(f.ctx, j.ID); err != nil || v.State != "QUEUED" {
 		t.Fatalf("incompatible worker received work: %+v %v", v, err)
 	}
-	w, err := f.e.Join(f.ctx, 1, "", workload.WasmKernel)
+	w, err := f.e.Join(f.ctx, 1, "", WorkerOptions{}, workload.WasmKernel)
 	if err != nil {
 		t.Fatal(err)
 	}

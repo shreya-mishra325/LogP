@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"browsercompute.local/runtime/internal/engine"
 	"browsercompute.local/runtime/internal/identity"
 	"browsercompute.local/runtime/internal/server"
 	"browsercompute.local/runtime/internal/wasm"
@@ -56,11 +57,14 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 	}
 	var listen, address, file, job, destination, kernelFile string
 	var localSlots int
+	var policy engine.Policy
 	switch cmd {
 	case "serve":
 		flags.StringVar(&listen, "listen", defaultListen, "coordinator bind address")
 		flags.StringVar(&kernelFile, "wasm-kernel", "", "path to the pinned Mandelbrot WebAssembly module")
-		flags.IntVar(&localSlots, "local-slots", 0, "run WebAssembly jobs on 1–4 coordinator slots (0 uses browser workers)")
+		flags.IntVar(&localSlots, "local-slots", 0, "coordinator WebAssembly slots (1–4, or 0 for browser-only)")
+		flags.BoolVar(&policy.Adaptive, "adaptive", false, "allow measured browser assistance on WebAssembly jobs")
+		flags.Float64Var(&policy.Margin, "hybrid-margin", 0.10, "minimum predicted fractional saving for browser assistance")
 	case "submit", "status", "result", "cancel":
 		flags.StringVar(&address, "server", "http://"+defaultListen, "trusted coordinator origin")
 		if cmd == "submit" {
@@ -84,7 +88,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 		return errors.New("unexpected positional arguments")
 	}
 	if cmd == "serve" {
-		cfg := server.Config{LocalSlots: localSlots}
+		cfg := server.Config{LocalSlots: localSlots, Policy: policy}
 		if kernelFile != "" {
 			module, err := wasm.Load(kernelFile)
 			if err != nil {
@@ -242,7 +246,6 @@ func saveResult(path string, res *http.Response) error {
 	if res.Header.Get("Content-Type") != "image/png" {
 		return errors.New("expected PNG response")
 	}
-	// Read a complete bounded response before creating the destination.
 	const maxPNG = 20 << 20
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxPNG+1))
 	if err != nil {

@@ -1,7 +1,7 @@
 const el = id => document.getElementById(id);
 const jsKernel = "mandelbrot.v1";
 const wasmKernel = "mandelbrot.v2";
-const {wasmPath, wasmIntegrity} = document.body.dataset;
+const {wasmPath, wasmIntegrity, batchTiles} = document.body.dataset;
 const supportsWasm = typeof WebAssembly === "object" && !!wasmPath && !!wasmIntegrity;
 const slots = el("slots");
 for (let i = 1; i <= Math.min(4, navigator.hardwareConcurrency || 1); i++) {
@@ -27,7 +27,7 @@ function updateControls() {
 function send(type, payload = {}) {
   const socket = session?.socket;
   if (socket?.readyState !== WebSocket.OPEN) return;
-  if (socket.bufferedAmount > 65536) {
+  if (socket.bufferedAmount > 4 * 96 * 1024) {
     stop("Connection stalled. Join again to continue.");
     return;
   }
@@ -115,7 +115,12 @@ function assign(p) {
     }
     if (wasm && data.module) session.module = data.module;
     const bytes = wasm ? data.bytes : data;
-    const data_b64 = btoa(String.fromCharCode(...new Uint8Array(bytes)));
+    const raw = new Uint8Array(bytes);
+    let binary = "";
+    for (let offset = 0; offset < raw.length; offset += 8192) {
+      binary += String.fromCharCode(...raw.subarray(offset, offset + 8192));
+    }
+    const data_b64 = btoa(binary);
     finish("result", {data_b64});
   };
   thread.onerror = event => {
@@ -123,7 +128,7 @@ function assign(p) {
     finish("task_error", {code: "kernel", message: "Kernel execution failed"});
   };
   try {
-    thread.postMessage(wasm ? {params: p.params, path: wasmPath, integrity: wasmIntegrity, module: session.module} : p.params);
+    thread.postMessage(wasm ? {params: p.params, extraTiles: p.extra_tiles, path: wasmPath, integrity: wasmIntegrity, module: session.module} : p.params);
   } catch {
     finish("task_error", {code: "worker", message: "Could not start the tile"});
   }
@@ -153,7 +158,9 @@ el("join").onclick = () => {
   current.joinTimeout = setTimeout(() => stop("Join timed out."), 6000);
   socket.onopen = () => {
     if (session !== current) return;
-    send("hello", {worker_token: token, slots: current.limit, supported_kernels: supportsWasm ? [jsKernel, wasmKernel] : [jsKernel]});
+    const hello = {worker_token: token, slots: current.limit, supported_kernels: supportsWasm ? [jsKernel, wasmKernel] : [jsKernel]};
+    if (supportsWasm && batchTiles === "true") hello.batch_tiles = true;
+    send("hello", hello);
     token = "";
   };
   socket.onclose = () => {

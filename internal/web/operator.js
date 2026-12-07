@@ -38,7 +38,7 @@ async function poll(current) {
     el("workers").replaceChildren(...workers.map(worker => {
       counts[worker.state]++;
       const li = document.createElement("li");
-      li.textContent = worker.session_id + " · " + worker.state + " · " + worker.active + "/" + worker.slots;
+      li.textContent = (worker.local ? "coordinator" : worker.session_id) + " · " + worker.state + " · " + worker.active + "/" + worker.slots;
       return li;
     }));
     el("counts").textContent = Object.entries(counts).map(([name, count]) => count + " " + name).join(" · ");
@@ -53,11 +53,16 @@ async function poll(current) {
     }
     el("status").textContent = job.reason ? job.state + " · " + job.reason : job.state;
     el("accepted").textContent = job.accepted + "/" + job.total;
+    const p = job.placement;
+    el("placement").hidden = !p;
+    if (p) {
+      el("placement").textContent = p.mode + " · " + p.reason +
+        " · " + (job.local_tiles || 0) + " local / " + (job.browser_tiles || 0) + " browser tiles";
+    }
     el("retries").textContent = job.retries;
     el("elapsed").textContent = (job.elapsed_ms / 1000).toFixed(1) + " s";
     el("cancel").disabled = !["QUEUED","RUNNING"].includes(job.state);
     el("download").disabled = job.state !== "SUCCEEDED";
-    // Limit requests per poll so a large backlog cannot monopolize the UI.
     for (let batch = 0; batch < 8 && current.cursor < job.accepted; batch++) {
       const page = await (await api(current,current.path + "/tiles?cursor=" + current.cursor)).json();
       if (current !== watch) return;
@@ -79,6 +84,7 @@ el("watch").onclick = () => {
   const id = el("job").value.trim();
   watch = {token, path: id ? "/api/v1/jobs/" + encodeURIComponent(id) : "", cursor: 0, controller: new AbortController()};
   canvas.hidden = true;
+  el("placement").hidden = true;
   for (const id of ["accepted", "elapsed", "retries"]) el(id).textContent = "—";
   el("cancel").disabled = el("download").disabled = true;
   poll(watch);

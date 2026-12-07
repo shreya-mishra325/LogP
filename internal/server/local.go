@@ -16,7 +16,7 @@ func (s *Server) startLocal(module *wasm.Module, slots int) error {
 	if err != nil {
 		return err
 	}
-	session, err := s.engine.Join(s.ctx, slots, "", workload.WasmKernel)
+	session, err := s.engine.Join(s.ctx, slots, "", engine.WorkerOptions{Local: true}, workload.WasmKernel)
 	if err != nil {
 		_ = executor.Close(context.Background())
 		return err

@@ -1,4 +1,3 @@
-// Package wasm loads the pinned, freestanding Mandelbrot module shared by both runtimes.
 package wasm
 
 import (

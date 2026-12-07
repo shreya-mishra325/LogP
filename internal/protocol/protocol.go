@@ -11,7 +11,11 @@ import (
 	"browsercompute.local/runtime/internal/workload"
 )
 
-const Version = 1
+const (
+	Version         = 1
+	MaxBatchTiles   = 8
+	TilesBytesLimit = MaxBatchTiles * 2 * 64 * 64
+)
 
 type Frame struct {
 	V         int             `json:"v"`
@@ -28,9 +32,10 @@ type Out struct {
 }
 
 type Hello struct {
-	Token   string   `json:"worker_token"`
-	Slots   int      `json:"slots"`
-	Kernels []string `json:"supported_kernels"`
+	Token      string   `json:"worker_token"`
+	Slots      int      `json:"slots"`
+	Kernels    []string `json:"supported_kernels"`
+	BatchTiles bool     `json:"batch_tiles,omitempty"`
 }
 
 type Welcome struct {
@@ -60,6 +65,7 @@ type Assignment struct {
 	Kernel        string          `json:"kernel"`
 	KernelVersion int             `json:"kernel_version"`
 	Params        workload.Params `json:"params"`
+	ExtraTiles    []workload.Rect `json:"extra_tiles,omitempty"`
 	Deadline      int64           `json:"deadline_ms"`
 }
 
@@ -89,8 +95,6 @@ func Decode(data []byte, dst any) error {
 	if len(data) == 0 || data[0] != '{' || !utf8.Valid(data) {
 		return errors.New("expected JSON object")
 	}
-	// All protocol objects are flat. Reject duplicate and differently cased keys
-	// before encoding/json can silently replace or fold them.
 	keys := make(map[string]struct{})
 	fields := json.NewDecoder(bytes.NewReader(data))
 	_, _ = fields.Token()
