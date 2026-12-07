@@ -8,7 +8,7 @@
 
 *Every browser is a potential compute node.*
 
-> **Status: Milestone 2 prototype.** The Go coordinator assembles Mandelbrot tiles from consenting browser workers or an explicitly enabled local WebAssembly executor. LogP is a provisional name. The planned v0.1 release includes later milestones, and performance benchmarking is pending.
+> **Status: Milestone 3 prototype.** The Go coordinator assembles Mandelbrot tiles and can choose whether to involve consenting browser workers in WebAssembly jobs. LogP is a provisional name. The first measurements use a single host, and multi-device evaluation remains pending.
 
 ## Overview
 
@@ -78,7 +78,7 @@ flowchart TD
     A --> O[Final output / live progress]
 ```
 
-Browser jobs use fixed-size pull scheduling. For WebAssembly jobs the operator chooses browser mode or fixed coordinator-local slots at startup. The performance profiler and adaptive placement are planned for M3.
+The original fixed pull modes remain available. Adaptive mode measures WebAssembly lease completions and decides whether to add browser slots to the local executor.
 
 | Component | Responsibility |
 |---|---|
@@ -89,7 +89,7 @@ Browser jobs use fixed-size pull scheduling. For WebAssembly jobs the operator c
 | Browser runtime | Dedicated Worker pool, explicit resource controls, deadlines, cancellation |
 | Recovery manager | Track task leases, detect expired or disconnected workers, requeue safely |
 | Aggregator | Validate task identity and result shape, accept once, reconstruct output |
-| Profiler (M3) | Estimate per-kernel performance, communication cost and module loading overhead |
+| Profiler (M3) | Track WebAssembly lease duration and effective throughput, including transport overhead |
 
 The Go coordinator uses a single goroutine to own mutable scheduling state. Network readers and writers communicate with this engine through bounded commands and events. Expensive computation and socket I/O must not block the state loop. This provides a straightforward consistency model without introducing distributed consensus. The coordinator remains a single failure domain.
 
@@ -171,11 +171,11 @@ T_i = Q_i + L_i + D_i / B_i + W / R_i + M_i
 | `W / R_i` | Work estimate divided by measured per-kernel throughput |
 | `M_i` | Module loading cost on a cache miss |
 
-The scheduler will estimate these quantities from actual measurements after consent, using bounded calibration and moving averages. Network cost must not be counted twice. If timing components cannot be isolated, a fitted combined overhead is preferable to false precision.
+The prototype estimates queue delay from work already assigned to each slot. It uses the coordinator's measured lease wall time to estimate an effective service rate that includes compute, dispatch and transport. Initial browser assignments can include module loading, so the first measurement is reported separately and a second successful tile supplies the first warm rate. Browser profiling uses tiles of a sufficiently large submitted job after explicit consent.
 
-It compares predicted **whole-job completion time** under local-only and hybrid allocations, including partitioning and aggregation overhead. The initial policy favors local execution unless the predicted hybrid benefit exceeds a configurable margin (proposed default: 10%). The scheduler groups fixed microtiles into batches based on observed throughput; faster workers can receive larger batches, slower workers smaller ones. In-flight microtiles are not split. Every scheduling decision should be inspectable.
+The scheduler compares estimated completion time for the remaining work under local-only and hybrid placement. It admits extra browser work when the predicted saving exceeds the configured margin (default 10%). Partitioning is complete when the decision is made. Final PNG assembly is shared by the two modes. Faster workers can receive larger batches of existing tiles, up to eight under one lease and deadline. The operator can inspect the current decision and accepted tile counts in the dashboard and the underlying estimates and sample counts through `status`.
 
-This is a proposed algorithm, not a proven innovation. Offloading, heterogeneous scheduling and dynamic partitioning are established research topics. The experiment is whether this particular cost model and implementation help in temporary, small browser clusters.
+Offloading, heterogeneous scheduling and dynamic partitioning are established research topics. The experiment is whether this approach improves completion time on temporary, small browser clusters.
 
 ## Flagship workload: Mandelbrot rendering
 
@@ -239,11 +239,10 @@ The benchmark and research directories are planned for later milestones.
 
 The source entry point and protocol identifiers are intentionally independent of the product name. The executable can be named `logp` for now (`logp.exe` on Windows).
 
-Use Go 1.25 or newer and a browser with Dedicated Workers and WebSockets. The coordinator embeds all runtime web assets. Start it from an interactive terminal to see the generated credentials, or provide both credential environment variables for unattended runs.
+Use Go 1.25 or newer and a browser with Dedicated Workers and WebSockets. The coordinator embeds all runtime web assets. Start it from an interactive terminal to see the generated credentials, or provide both credential environment variables for unattended runs. The default address is `http://127.0.0.1:8080`.
 
 ```sh
 go run ./cmd/coordinator serve
-# Default: http://127.0.0.1:8080
 ```
 
 In a second terminal, load the displayed operator credential into the CLI environment without placing it in shell history. This example works in Bash and Zsh.
@@ -261,9 +260,17 @@ Copy the returned `id` into `JOB_ID`. Before joining a worker, `status` should s
 ```sh
 JOB_ID='paste-the-returned-job-id-here'
 go run ./cmd/coordinator status --job "$JOB_ID"
-# After SUCCEEDED, use a path that does not already exist.
+```
+
+After the job reaches `SUCCEEDED`, save the PNG to a new path.
+
+```sh
 go run ./cmd/coordinator result --job "$JOB_ID" --out output.png
-# To cancel a separate queued or running job:
+```
+
+To cancel a queued or running job, set `JOB_ID` to that job and run the cancel command.
+
+```sh
 go run ./cmd/coordinator cancel --job "$JOB_ID"
 ```
 
@@ -307,6 +314,16 @@ go run ./cmd/coordinator serve --wasm-kernel kernels/mandelbrot.v2.wasm --local-
 
 Reload the operator credential and submit the same sample. The coordinator executes v2 tiles without a joined browser. To compare the modes, download each completed job to a different path and run `cmp browser.png local.png`. The v1 sample still uses JavaScript in a consenting browser. The runtime never automatically changes a job's kernel.
 
+### Run adaptive placement
+
+Build the portable kernel as above. Start the coordinator with local slots and adaptive mode enabled.
+
+```sh
+go run ./cmd/coordinator serve --wasm-kernel kernels/mandelbrot.v2.wasm --local-slots 2 --adaptive
+```
+
+Join a browser worker at `/worker`, then submit `examples/mandelbrot-wasm.json`. Use the same operator credential and job ID to watch progress at `/` or through `go run ./cmd/coordinator status --job "$JOB_ID"`. Small jobs can finish entirely on the coordinator. On larger jobs the dashboard reports whether browser assistance was selected and how many tiles each side completed. Set `--hybrid-margin 0.20` to require a predicted improvement above 20%.
+
 ## Safety, privacy and resource limits
 
 - No hidden background computation, anonymous public workers, cryptomining or automatic participation.
@@ -333,7 +350,7 @@ The aim is to demonstrate real usefulness, not merely successful distribution. C
 
 Test different worker counts, mixed device capabilities, workload sizes, computation-to-transfer ratios, cold and warm module caches, latency and worker loss. Record end-to-end latency, median and p95 completion time, spread, throughput, actual network bytes, worker busy time, retry counts, recovery time and scheduling overhead. Define speedup as local baseline duration divided by policy duration. Report hardware, browser versions, topology, repetitions (target at least ten per configuration when feasible), warm-up, raw results and failures. A browser-context test on a single host demonstrates the protocol, not multi-device speedup. Compare against an optimized local implementation using the same WASM module in M3.
 
-**Current benchmark status:** no measurements. Negative results are valid research outcomes. The hypothesis is that the adaptive policy avoids overhead-bound offloading and helps some heterogeneous scenarios; it may not outperform simpler scheduling in every case.
+**Current benchmark status:** same-host timings for fixed local, fixed browser and adaptive execution. Multi-device trials, the round-robin comparison and the full benchmark matrix remain open. See the [benchmark methodology and results](benchmarks/README.md).
 
 ### Testing gates
 
@@ -350,18 +367,22 @@ Run the browser suite after building the coordinator. Node.js and Playwright are
 npm --prefix browser ci
 (cd browser && npx playwright install chromium)
 npm --prefix browser test
-# Alternatively, use a locally installed Google Chrome.
+```
+
+To use a locally installed Google Chrome, set the browser channel.
+
+```sh
 BROWSER_CHANNEL=chrome npm --prefix browser test
 ```
 
-To exercise the M2 browser path, generate the module before running the Go tests and then select the artifact for Playwright. If the artifact is absent the Go suite skips its two module-dependent tests explicitly.
+To exercise the WebAssembly and adaptive browser paths, generate the module before running the Go tests and then select the artifact for Playwright. If the artifact is absent the Go suite skips its two module-dependent tests explicitly.
 
 ```sh
 go test ./...
 BROWSER_COMPUTE_TEST_WASM="$PWD/kernels/mandelbrot.v2.wasm" npm --prefix browser test
 ```
 
-The Go tests exercise lease expiry, stale and duplicate results, bounded retries, cancellation, resource caps, transport validation and PNG assembly. The Playwright suite uses two independent Chromium browser contexts and checks consent, real tile execution, disconnect recovery, the full iteration buffer, PNG pixels, the dashboard canvas and worker controls. The Go test, race, vet and build commands passed on macOS arm64 with Go 1.25.11. The M1 Playwright run passed with Node.js 24.22.0 and Chrome 158.0.8127.37 on one host. For M2, the Go test, race, vet and build commands passed on macOS arm64 with Go 1.27.4. All three WebAssembly Playwright tests passed with Node.js 24.22.0 and Chrome 158.0.8127.108 on one host. They compare the browser and local iteration buffers and PNG bytes, check compiled-module reuse after the first tile, and verify that changed module bytes are rejected. A separate physical-device LAN test is still pending. See [implementation notes](docs/decisions.md).
+The Go tests exercise lease expiry, stale and duplicate results, bounded retries, cancellation, resource caps, transport validation and PNG assembly. The Playwright suite uses two independent Chromium browser contexts and checks consent, real tile execution, disconnect recovery, the full iteration buffer, PNG pixels, the dashboard canvas and worker controls. The Go test, race, vet and build commands passed on macOS arm64 with Go 1.25.11. The M1 Playwright run passed with Node.js 24.22.0 and Chrome 158.0.8127.37 on one host. For M2, the Go test, race, vet and build commands passed on macOS arm64 with Go 1.27.4. All three WebAssembly Playwright tests passed with Node.js 24.22.0 and Chrome 158.0.8127.108 on one host. They compare the browser and local iteration buffers and PNG bytes, check compiled-module reuse after the first tile, and verify that changed module bytes are rejected. The M3 WebAssembly suite passed all five tests, including small-job local placement, bounded profiling on a larger job, and packed browser results. The Go tests, race detector, vet and build passed on the same Go 1.27.4 host. A separate physical-device LAN test is still pending. See [implementation notes](docs/decisions.md).
 
 ## Roadmap
 
@@ -369,7 +390,7 @@ The Go tests exercise lease expiry, stale and duplicate results, bounded retries
 |---|---|---|
 | M1 — Foundation | Go coordinator, browser JS worker pool, fixed tiles, pull scheduling, leases, real Mandelbrot output and recovery | Prototype implemented |
 | M2 — Portable execution | Approved WASM kernel, module caching, matching local executor | Prototype implemented |
-| M3 — Adaptive scheduling | Worker profiling, cost-aware local/hybrid choice, dynamic batches, comparative experiments | Planned |
+| M3 — Adaptive scheduling | Worker profiling, cost-aware local/hybrid choice, dynamic batches, comparative experiments | Prototype implemented, same-host measurements recorded |
 | M4 — Evaluation and release | Seeded Monte Carlo workload, raw benchmark data, documentation, installable release | Planned |
 
 The v0.1 target includes all four milestones. WebRTC/P2P, decentralized coordination, GPU acceleration, arbitrary-code execution, public volunteer networks, financial incentives, distributed storage and general DAG orchestration are not part of this target. They require separate design and safety decisions.
