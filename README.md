@@ -8,7 +8,7 @@
 
 *Every browser is a potential compute node.*
 
-> **Status: Milestone 1 prototype.** The Go coordinator distributes Mandelbrot tiles to consenting browser sessions and assembles their results into a PNG. LogP is a provisional name. The planned v0.1 release includes later milestones, and performance benchmarking is pending.
+> **Status: Milestone 2 prototype.** The Go coordinator assembles Mandelbrot tiles from consenting browser workers or an explicitly enabled local WebAssembly executor. LogP is a provisional name. The planned v0.1 release includes later milestones, and performance benchmarking is pending.
 
 ## Overview
 
@@ -50,7 +50,7 @@ Suitable workloads can be partitioned without frequent inter-task communication,
 - **Elastic participation:** browser sessions can join and leave during a job; abandoned work becomes available again.
 - **Correctness before speed:** server-owned leases, bounded retries and one accepted output per logical task in a coordinator lifetime.
 - **Cost-aware execution:** compare local and hybrid execution instead of distributing every job indiscriminately.
-- **Portable computation:** approved WebAssembly kernels run on both browser and coordinator-local runtimes in later milestones.
+- **Portable computation:** the same approved WebAssembly module runs in the browser and on the coordinator.
 - **Small operational footprint:** no external database, message broker, Kubernetes or worker installation required for the planned first release.
 - **Evidence over claims:** reproducible tests and benchmark data determine whether the proposed scheduling policy is useful.
 
@@ -70,14 +70,15 @@ flowchart TD
     B2 --> W2[Dedicated worker pool]
     W1 --> K1[Approved JS / WASM kernel]
     W2 --> K2[Approved JS / WASM kernel]
-    S -. M2 and M3 .-> L[Local WASM executor]
+    S -->|M2 fixed local mode| L[Local WASM executor]
+    L --> A
     K1 --> A[Result acceptance and aggregation]
     K2 --> A
     L --> A
     A --> O[Final output / live progress]
 ```
 
-The diagram represents the target design. M1 uses fixed JavaScript kernels and pull-based scheduling; WASM and adaptive placement are later milestones.
+Browser jobs use fixed-size pull scheduling. For WebAssembly jobs the operator chooses browser mode or fixed coordinator-local slots at startup. The performance profiler and adaptive placement are planned for M3.
 
 | Component | Responsibility |
 |---|---|
@@ -121,7 +122,7 @@ Execution attempts can occur more than once. Result acceptance is at most once p
 
 ## Communication protocol
 
-M1 uses versioned JSON text frames over WebSockets. The HTTP operator API is separate from the worker transport. Each worker session has a server-issued identity; each assignment has an independent lease ID.
+Browser workers use versioned JSON text frames over WebSockets. The HTTP operator API is separate from the worker transport. Each worker session has a server-issued identity; each assignment has an independent lease ID.
 
 ```json
 {
@@ -152,7 +153,7 @@ A pull scheduler assigns pending tasks to connected workers that declare free sl
 
 ### M2: portable kernels
 
-An approved WebAssembly module is compiled once and executed through the browser WebAssembly API and the local Go runtime (wazero). Both sides should use the same module bytes, explicit ABI and version. A content hash identifies the module for caching, not arbitrary publisher trust. Dedicated Workers provide cancellation boundaries; the local runtime uses context cancellation and memory limits.
+The browser WebAssembly API and the local Go runtime (wazero) execute the same pinned Mandelbrot module. Both use a 64-byte little-endian tile ABI. A browser session keeps the compiled module in memory after the first successful tile, and the coordinator-local runtime compiles once per coordinator instance. Dedicated Workers provide cancellation boundaries in the browser. The Go executor uses context cancellation and a one-page memory limit.
 
 ### M3: adaptive placement and partitioning
 
@@ -202,9 +203,9 @@ The completed canvas and server-reported counts below come from the Chromium int
 |---|---|
 | Coordinator, CLI, scheduler | Go, standard library, goroutines and channels |
 | Worker transport | `github.com/coder/websocket` (pinned dependency) |
-| Browser runtime (M1) | HTML, CSS, JavaScript ES modules, Dedicated Workers |
-| Portable kernels (M2) | Rust or C compiled to WebAssembly; explicit bounded ABI |
-| Local execution (M2) | wazero |
+| Browser runtime | HTML, CSS, JavaScript ES modules, Dedicated Workers |
+| Portable kernels (M2) | Freestanding C compiled to WebAssembly with an explicit bounded ABI |
+| Local execution (M2) | wazero v1.12.0 |
 | Visualization | Canvas; embedded static assets |
 | Testing | Go tests, race detector, Playwright for browser integration |
 | Initial state | In-memory, bounded |
@@ -221,6 +222,8 @@ internal/protocol/     typed envelopes and validation
 internal/workload/     partitioners, reference kernels, aggregation
 internal/web/          embedded pages, worker scripts
 internal/identity/     display identity and CLI label
+internal/wasm/         pinned module loader and wazero executor
+kernels/               freestanding Mandelbrot source and build script
 browser/               development-only Chromium integration tests
 examples/              sample job inputs and walkthroughs
 benchmarks/            methodology, scripts, measured results
@@ -270,7 +273,7 @@ For a second laptop on a trusted private LAN, stop the loopback instance and sta
 go run ./cmd/coordinator serve --listen 0.0.0.0:8080
 ```
 
-Open `http://<coordinator-LAN-IP>:8080/worker` on the second laptop. Enter the newly issued worker credential and select **Join**. Keep both worker pages visible while submitting the example again from the coordinator host. The dashboard lists both sessions. For a longer recovery exercise, submit a larger fixture after the first job ends.
+Reload the newly issued operator credential in the terminal and dashboard after restarting. Open `http://<coordinator-LAN-IP>:8080/worker` on the second laptop. Enter the new worker credential and select **Join**. Keep both worker pages visible while submitting the example again from the coordinator host. The dashboard lists both sessions. For a longer recovery exercise, submit a larger fixture after the first job ends.
 
 ```sh
 sed -e 's/"width":1024/"width":2048/' -e 's/"height":768/"height":2048/' \
@@ -280,6 +283,29 @@ go run ./cmd/coordinator submit --file /tmp/mandelbrot-recovery.json
 ```
 
 Watch the new job ID and close one worker while its active tile count is positive. The dashboard should show the lost session and a retry while the other worker continues. Test **Pause**, **Resume** and **Stop** on the worker page. Switching away from a worker tab should pause it until explicit Resume. Plain HTTP exposes traffic on the LAN. Use non-sensitive inputs and keep the coordinator off the public internet.
+
+### Run the portable kernel
+
+Go remains the coordinator build tool. To enable the optional WebAssembly kernel, first generate the ignored module file with the Clang from [WASI SDK 34](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34). The build targets freestanding WebAssembly and uses no WASI imports.
+
+```sh
+WASM_CLANG=/path/to/wasi-sdk-34/bin/clang sh kernels/build.sh
+go run ./cmd/coordinator serve --wasm-kernel kernels/mandelbrot.v2.wasm
+```
+
+In browser mode, open `/worker` and select **Join** as above. In a second terminal, load the operator credential and submit the WebAssembly sample.
+
+```sh
+go run ./cmd/coordinator submit --file examples/mandelbrot-wasm.json
+```
+
+For coordinator-local execution, stop the server and restart it with a fixed slot count.
+
+```sh
+go run ./cmd/coordinator serve --wasm-kernel kernels/mandelbrot.v2.wasm --local-slots 2
+```
+
+Reload the operator credential and submit the same sample. The coordinator executes v2 tiles without a joined browser. To compare the modes, download each completed job to a different path and run `cmp browser.png local.png`. The v1 sample still uses JavaScript in a consenting browser. The runtime never automatically changes a job's kernel.
 
 ## Safety, privacy and resource limits
 
@@ -328,14 +354,21 @@ npm --prefix browser test
 BROWSER_CHANNEL=chrome npm --prefix browser test
 ```
 
-The Go tests exercise lease expiry, stale and duplicate results, bounded retries, cancellation, resource caps, transport validation and PNG assembly. The Playwright suite uses two independent Chromium browser contexts and checks consent, real tile execution, disconnect recovery, the full iteration buffer, PNG pixels, the dashboard canvas and worker controls. The Go test, race, vet and build commands passed on macOS arm64 with Go 1.25.11. Both Playwright tests passed with Node.js 24.22.0 and Chrome 158.0.8127.37 on the same host. A separate physical-device LAN test is still pending. See [implementation notes](docs/decisions.md).
+To exercise the M2 browser path, generate the module before running the Go tests and then select the artifact for Playwright. If the artifact is absent the Go suite skips its two module-dependent tests explicitly.
+
+```sh
+go test ./...
+BROWSER_COMPUTE_TEST_WASM="$PWD/kernels/mandelbrot.v2.wasm" npm --prefix browser test
+```
+
+The Go tests exercise lease expiry, stale and duplicate results, bounded retries, cancellation, resource caps, transport validation and PNG assembly. The Playwright suite uses two independent Chromium browser contexts and checks consent, real tile execution, disconnect recovery, the full iteration buffer, PNG pixels, the dashboard canvas and worker controls. The Go test, race, vet and build commands passed on macOS arm64 with Go 1.25.11. The M1 Playwright run passed with Node.js 24.22.0 and Chrome 158.0.8127.37 on one host. For M2, the Go test, race, vet and build commands passed on macOS arm64 with Go 1.27.4. All three WebAssembly Playwright tests passed with Node.js 24.22.0 and Chrome 158.0.8127.108 on one host. They compare the browser and local iteration buffers and PNG bytes, check compiled-module reuse after the first tile, and verify that changed module bytes are rejected. A separate physical-device LAN test is still pending. See [implementation notes](docs/decisions.md).
 
 ## Roadmap
 
 | Milestone | Deliverable | Status |
 |---|---|---|
 | M1 — Foundation | Go coordinator, browser JS worker pool, fixed tiles, pull scheduling, leases, real Mandelbrot output and recovery | Prototype implemented |
-| M2 — Portable execution | Approved WASM kernel, module caching, matching local executor | Planned |
+| M2 — Portable execution | Approved WASM kernel, module caching, matching local executor | Prototype implemented |
 | M3 — Adaptive scheduling | Worker profiling, cost-aware local/hybrid choice, dynamic batches, comparative experiments | Planned |
 | M4 — Evaluation and release | Seeded Monte Carlo workload, raw benchmark data, documentation, installable release | Planned |
 
