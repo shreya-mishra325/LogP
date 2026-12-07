@@ -6,10 +6,11 @@ const {once} = require("node:events");
 const readline = require("node:readline");
 const path = require("node:path");
 
+const wasmFile = process.env.BROWSER_COMPUTE_TEST_WASM;
 const operator = "test-only-operator";
 const worker = "test-only-worker";
 const example = {
-  kernel: "mandelbrot.v1", width: 65, height: 49, max_iter: 32,
+  kernel: wasmFile ? "mandelbrot.v2" : "mandelbrot.v1", width: 65, height: 49, max_iter: 32,
   xmin: -2.2, xmax: 0.8, ymin: -1.2, ymax: 1.2, tile_size: 16,
 };
 
@@ -24,33 +25,41 @@ async function cli(command, ...args) {
   });
   return stdout ? JSON.parse(stdout) : undefined;
 }
-test.beforeAll(async () => {
-  child = spawn(binary, ["serve", "--listen", "127.0.0.1:0"], {
+async function startCoordinator(args = []) {
+  const processHandle = spawn(binary, ["serve", "--listen", "127.0.0.1:0", ...args], {
     env: {...process.env, BROWSER_COMPUTE_OPERATOR_TOKEN: operator, BROWSER_COMPUTE_WORKER_TOKEN: worker},
     stdio: ["ignore", "pipe", "inherit"],
   });
-  const lines = readline.createInterface({input: child.stdout});
+  const lines = readline.createInterface({input: processHandle.stdout});
   const [line] = await Promise.race([
     once(lines, "line"),
-    once(child, "exit").then(([code]) => { throw new Error("Coordinator exited: " + code); }),
+    once(processHandle, "exit").then(([code]) => { throw new Error("Coordinator exited: " + code); }),
   ]);
   expect(line).toMatch(/^Listening on 127\.0\.0\.1:\d+$/);
-  origin = "http://" + line.slice("Listening on ".length);
-});
-test.afterAll(async () => {
-  if (child?.pid && child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, "exit");
-    child.kill("SIGTERM");
+  return {processHandle, address: "http://" + line.slice("Listening on ".length)};
+}
+
+async function stopCoordinator(processHandle) {
+  if (processHandle?.pid && processHandle.exitCode === null && processHandle.signalCode === null) {
+    const exited = once(processHandle, "exit");
+    processHandle.kill("SIGTERM");
     const [status] = await exited;
     expect(status).toBe(0);
   }
+}
+
+test.beforeAll(async () => {
+  const coordinator = await startCoordinator(wasmFile ? ["--wasm-kernel", wasmFile] : []);
+  child = coordinator.processHandle;
+  origin = coordinator.address;
 });
+test.afterAll(() => stopCoordinator(child));
 
 async function openWorker(context, held = false) {
   await context.addInitScript(hold => {
     const Native = window.Worker;
     const NativeSocket = window.WebSocket;
-    const gate = window.testGate = {started: 0, terminated: 0, sockets: 0, assignments: [], pending: [], hold};
+    const gate = window.testGate = {started: 0, terminated: 0, sockets: 0, assignments: [], pending: [], warm: 0, hold};
     window.WebSocket = class extends NativeSocket {
       constructor(...args) {
         super(...args);
@@ -67,6 +76,7 @@ async function openWorker(context, held = false) {
         gate.started++;
       }
       postMessage(...args) {
+        if (args[0]?.module instanceof WebAssembly.Module) gate.warm++;
         if (gate.hold) {
           this.release = () => super.postMessage(...args);
           gate.pending.push(this);
@@ -90,14 +100,14 @@ async function join(page) {
   await expect(page.locator("#status")).toHaveText("Joined");
 }
 
-async function submit(api) {
-  const response = await api.post("/api/v1/jobs", {data: example});
+async function submit(api, input = example) {
+  const response = await api.post("/api/v1/jobs", {data: input});
   expect(response.status()).toBe(201);
   return "/api/v1/jobs/" + (await response.json()).id;
 }
 
-async function operatorAPI(playwright) {
-  return playwright.request.newContext({baseURL: origin, extraHTTPHeaders: {Authorization: "Bearer " + operator}});
+async function operatorAPI(playwright, address = origin) {
+  return playwright.request.newContext({baseURL: address, extraHTTPHeaders: {Authorization: "Bearer " + operator}});
 }
 
 function reference() {
@@ -122,6 +132,8 @@ test("two consenting Chromium contexts render tiles and recover a disconnected l
   const api = await operatorAPI(playwright);
   const first = await browser.newContext();
   const second = await browser.newContext();
+  let moduleFetches = 0;
+  first.on("request", r => { if (r.url().endsWith(".wasm")) moduleFetches++; });
   try {
     const a = await openWorker(first, true);
     const file = testInfo.outputPath("mandelbrot.json");
@@ -129,6 +141,7 @@ test("two consenting Chromium contexts render tiles and recover a disconnected l
     const {id} = await cli("submit", "--file", file);
     const job = "/api/v1/jobs/" + id;
     expect(await a.evaluate(() => [testGate.sockets, testGate.started])).toEqual([0, 0]);
+    expect(moduleFetches).toBe(0);
     expect((await cli("status", "--job", id)).state).toBe("QUEUED");
     await join(a);
     await expect(a.locator("#active")).toHaveText("1");
@@ -136,6 +149,11 @@ test("two consenting Chromium contexts render tiles and recover a disconnected l
     await expect.poll(async () => (await (await api.get(job)).json()).accepted).toBe(1);
     await expect.poll(() => a.evaluate(() => testGate.assignments.length)).toBe(2);
     const abandoned = await a.evaluate(() => testGate.assignments[1]);
+    if (wasmFile) {
+      expect(abandoned).toMatchObject({kernel: "mandelbrot.v2", kernel_version: 2});
+      expect(moduleFetches).toBe(1);
+      expect(await a.evaluate(() => testGate.warm)).toBe(1);
+    }
     const b = await openWorker(second, true);
     await join(b);
     await expect(b.locator("#active")).toHaveText("1");
@@ -165,6 +183,22 @@ test("two consenting Chromium contexts render tiles and recover a disconnected l
     const output = testInfo.outputPath("mandelbrot.png");
     await cli("result", "--job", id, "--out", output);
     const png = await readFile(output);
+    if (wasmFile) {
+      const local = await startCoordinator(["--wasm-kernel", wasmFile, "--local-slots", "2"]);
+      const localAPI = await operatorAPI(playwright, local.address);
+      try {
+        const localJob = await submit(localAPI);
+        await expect.poll(async () => (await (await localAPI.get(localJob)).json()).state).toBe("SUCCEEDED");
+        const localPNG = await (await localAPI.get(localJob + "/result")).body();
+        expect(localPNG.equals(png)).toBe(true);
+        const localTiles = (await (await localAPI.get(localJob + "/tiles")).json()).tiles;
+        const order = (a, b) => a.y - b.y || a.x - b.x;
+        expect(localTiles.sort(order)).toEqual(tiles.sort(order));
+      } finally {
+        await localAPI.dispose();
+        await stopCoordinator(local.processHandle);
+      }
+    }
     const pixels = await b.evaluate(async bytes => {
       const img = await createImageBitmap(new Blob([new Uint8Array(bytes)], {type: "image/png"}));
       const canvas = new OffscreenCanvas(img.width, img.height);
@@ -232,6 +266,32 @@ test("pause, visibility loss, explicit resume and Stop terminate held Dedicated 
     expect(await page.evaluate(() => [testGate.started, testGate.terminated, testGate.sockets])).toEqual([3, 3, 1]);
     await expect.poll(async () => (await (await api.get(job)).json()).retries).toBe(3);
     expect((await cli("cancel", "--job", job.split("/").at(-1))).state).toBe("CANCELLED");
+  } finally {
+    await context.close();
+    await api.dispose();
+  }
+});
+
+test("browser rejects changed WebAssembly bytes", async ({browser, playwright}) => {
+  test.skip(!wasmFile, "requires the generated WebAssembly module");
+  const api = await operatorAPI(playwright);
+  const context = await browser.newContext();
+  try {
+    let intercepted = 0;
+    await context.route("**/kernels/*.wasm", async route => {
+      const response = await route.fetch();
+      const original = await response.body();
+      // Append a valid empty custom section. The module still compiles and has the same exports.
+      const modified = Buffer.concat([original, Buffer.from([0, 1, 0])]);
+      intercepted++;
+      await route.fulfill({status: 200, contentType: "application/wasm", body: modified});
+    });
+    const page = await openWorker(context);
+    const job = await submit(api, {...example, width: 16, height: 16});
+    await join(page);
+    await expect.poll(async () => (await (await api.get(job)).json()).state).toBe("FAILED");
+    expect(intercepted).toBe(3);
+    expect((await (await api.get(job)).json()).accepted).toBe(0);
   } finally {
     await context.close();
     await api.dispose();
