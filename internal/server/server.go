@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 
 type Config struct {
 	Module     *wasm.Module
+	MonteCarlo *wasm.Module
 	LocalSlots int
 	Policy     engine.Policy
 }
@@ -42,7 +44,7 @@ type Server struct {
 	sockets          sync.WaitGroup
 	browserWasm      bool
 	adaptive         bool
-	wasmEnabled      bool
+	enabledKernels   []string
 	localDone        <-chan struct{}
 }
 
@@ -51,11 +53,15 @@ func New(ctx context.Context, operator, worker string, display identity.Display,
 		strings.ContainsAny(operator+worker, " \t\r\n") || match(sha256.Sum256([]byte(operator)), worker) {
 		return nil, errors.New("credentials must be distinct, nonempty and at most 512 bytes without whitespace")
 	}
-	if cfg.LocalSlots < 0 || cfg.LocalSlots > 4 || (cfg.LocalSlots > 0 && cfg.Module == nil) {
+	if cfg.LocalSlots < 0 || cfg.LocalSlots > 4 || (cfg.LocalSlots > 0 && cfg.Module == nil && cfg.MonteCarlo == nil) {
 		return nil, errors.New("local execution requires a pinned WebAssembly module and 1–4 slots")
 	}
 	if cfg.Policy.Adaptive && (cfg.LocalSlots == 0 || math.IsNaN(cfg.Policy.Margin) || cfg.Policy.Margin < 0 || cfg.Policy.Margin >= 1) {
 		return nil, errors.New("adaptive execution requires local slots and a hybrid margin in [0, 1)")
+	}
+	if (cfg.Module != nil && cfg.Module.Kernel() != workload.WasmKernel) ||
+		(cfg.MonteCarlo != nil && cfg.MonteCarlo.Kernel() != workload.MonteCarloKernel) {
+		return nil, errors.New("WebAssembly module does not match its configured kernel")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Server{
@@ -63,21 +69,35 @@ func New(ctx context.Context, operator, worker string, display identity.Display,
 		operator: sha256.Sum256([]byte(operator)), worker: sha256.Sum256([]byte(worker)),
 		unauthenticated: make(chan struct{}, 8), connections: make(chan struct{}, engine.MaxWorkers+8),
 		api:         make(chan struct{}, 8),
-		wasmEnabled: cfg.Module != nil,
-		browserWasm: cfg.Module != nil && (cfg.LocalSlots == 0 || cfg.Policy.Adaptive),
+		browserWasm: (cfg.Module != nil || cfg.MonteCarlo != nil) && (cfg.LocalSlots == 0 || cfg.Policy.Adaptive),
 		adaptive:    cfg.Policy.Adaptive,
 	}
 	var asset web.KernelAsset
+	var modules []*wasm.Module
+	for _, module := range []*wasm.Module{cfg.Module, cfg.MonteCarlo} {
+		if module == nil {
+			continue
+		}
+		modules = append(modules, module)
+		s.enabledKernels = append(s.enabledKernels, module.Kernel())
+		if s.browserWasm {
+			path := "/kernels/" + module.Digest() + ".wasm"
+			if module.Kernel() == workload.MonteCarloKernel {
+				asset.MonteCarloPath, asset.MonteCarloIntegrity = path, module.Integrity()
+			} else {
+				asset.Path, asset.Integrity, asset.BatchTiles = path, module.Integrity(), s.adaptive
+			}
+			s.mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/wasm")
+				http.ServeContent(w, r, module.Kernel()+".wasm", time.Time{}, module.Reader())
+			})
+		}
+	}
 	if s.browserWasm {
-		asset = web.KernelAsset{Path: "/kernels/" + cfg.Module.Digest() + ".wasm", Integrity: cfg.Module.Integrity(), BatchTiles: s.adaptive}
-		s.mux.HandleFunc("GET "+asset.Path, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/wasm")
-			http.ServeContent(w, r, "mandelbrot.v2.wasm", time.Time{}, cfg.Module.Reader())
-		})
 		s.mux.Handle("GET /wasm-kernel.js", web.Assets())
 	}
 	if cfg.LocalSlots > 0 {
-		if err := s.startLocal(cfg.Module, cfg.LocalSlots); err != nil {
+		if err := s.startLocal(modules, cfg.LocalSlots); err != nil {
 			s.Close()
 			return nil, err
 		}
@@ -188,26 +208,13 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "invalid or oversized job body")
 		return
 	}
-	var in workload.Input
-	var fields struct {
-		workload.Input
-		XMin *float64 `json:"xmin"`
-		XMax *float64 `json:"xmax"`
-		YMin *float64 `json:"ymin"`
-		YMax *float64 `json:"ymax"`
-	}
-	if protocol.Decode(data, &fields) != nil || fields.XMin == nil || fields.XMax == nil || fields.YMin == nil || fields.YMax == nil {
-		problem(w, 400, "invalid job object")
-		return
-	}
-	in = fields.Input
-	in.XMin, in.XMax, in.YMin, in.YMax = *fields.XMin, *fields.XMax, *fields.YMin, *fields.YMax
-	if err := in.Validate(); err != nil {
+	in, err := decodeInput(data)
+	if err != nil {
 		problem(w, 400, err.Error())
 		return
 	}
-	if in.Kernel == workload.WasmKernel && !s.wasmEnabled {
-		problem(w, 400, "Mandelbrot WebAssembly is disabled on this coordinator")
+	if in.Kernel != workload.Kernel && !slices.Contains(s.enabledKernels, in.Kernel) {
+		problem(w, 400, "requested WebAssembly kernel is disabled on this coordinator")
 		return
 	}
 	v, err := s.engine.Submit(r.Context(), in)
@@ -217,6 +224,45 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Location", "/api/v1/jobs/"+v.ID)
 	writeJSON(w, 201, v)
+}
+
+func decodeInput(data []byte) (workload.Input, error) {
+	invalid := errors.New("invalid job object")
+	var header struct {
+		Kernel string `json:"kernel"`
+	}
+	if json.Unmarshal(data, &header) != nil {
+		return workload.Input{}, invalid
+	}
+	var in workload.Input
+	if header.Kernel == workload.MonteCarloKernel {
+		var fields struct {
+			Kernel  string  `json:"kernel"`
+			Samples uint32  `json:"samples"`
+			Seed    *uint32 `json:"seed"`
+		}
+		if protocol.Decode(data, &fields) != nil || fields.Seed == nil {
+			return in, invalid
+		}
+		in = workload.Input{Kernel: fields.Kernel, Samples: fields.Samples, Seed: *fields.Seed}
+	} else {
+		var fields struct {
+			workload.Input
+			XMin    *float64        `json:"xmin"`
+			XMax    *float64        `json:"xmax"`
+			YMin    *float64        `json:"ymin"`
+			YMax    *float64        `json:"ymax"`
+			Samples json.RawMessage `json:"samples"`
+			Seed    json.RawMessage `json:"seed"`
+		}
+		if protocol.Decode(data, &fields) != nil || len(fields.Samples) != 0 || len(fields.Seed) != 0 ||
+			fields.XMin == nil || fields.XMax == nil || fields.YMin == nil || fields.YMax == nil {
+			return in, invalid
+		}
+		in = fields.Input
+		in.XMin, in.XMax, in.YMin, in.YMax = *fields.XMin, *fields.XMax, *fields.YMin, *fields.YMax
+	}
+	return in, in.Validate()
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
@@ -256,13 +302,17 @@ func (s *Server) tiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) result(w http.ResponseWriter, r *http.Request) {
-	in, tiles, err := s.engine.Result(r.Context(), r.PathValue("id"))
+	result, err := s.engine.Result(r.Context(), r.PathValue("id"))
 	if err != nil {
 		engineError(w, err)
 		return
 	}
+	if result.Input.Kernel == workload.MonteCarloKernel {
+		writeJSON(w, 200, workload.EstimatePi(result.Input, result.Inside))
+		return
+	}
 	w.Header().Set("Content-Type", "image/png")
-	_ = workload.PNG(w, in, tiles)
+	_ = workload.PNG(w, result.Input, result.Tiles)
 }
 
 func (s *Server) workers(w http.ResponseWriter, r *http.Request) {

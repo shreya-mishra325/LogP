@@ -15,13 +15,16 @@ import (
 )
 
 const (
-	digestHex     = "7fd0c87984dfaf4adf1a3e0d9faf9d8a241d9861ba30021928be676ded2fcd87"
-	inputSize     = 64
-	maxModuleSize = 64 << 10
+	digestHex        = "7fd0c87984dfaf4adf1a3e0d9faf9d8a241d9861ba30021928be676ded2fcd87"
+	monteCarloDigest = "c0545212464ad3e62a0fdcc31043805b5f8f540f19202540728e7bd7fb69c68e"
+	inputSize        = 64
+	maxModuleSize    = 64 << 10
 )
 
 type Module struct {
-	data []byte
+	data   []byte
+	kernel string
+	digest [32]byte
 }
 
 func Load(path string) (*Module, error) {
@@ -35,17 +38,25 @@ func Load(path string) (*Module, error) {
 		return nil, err
 	}
 	digest := sha256.Sum256(data)
-	if len(data) > maxModuleSize || hex.EncodeToString(digest[:]) != digestHex {
-		return nil, errors.New("WebAssembly module does not match the pinned Mandelbrot SHA-256")
+	var kernel string
+	switch hex.EncodeToString(digest[:]) {
+	case digestHex:
+		kernel = workload.WasmKernel
+	case monteCarloDigest:
+		kernel = workload.MonteCarloKernel
 	}
-	return &Module{data: data}, nil
+	if len(data) > maxModuleSize || kernel == "" {
+		return nil, errors.New("WebAssembly module does not match a pinned kernel SHA-256")
+	}
+	return &Module{data: data, kernel: kernel, digest: digest}, nil
 }
 
-func (m *Module) Digest() string { return digestHex }
+func (m *Module) Kernel() string { return m.kernel }
+
+func (m *Module) Digest() string { return hex.EncodeToString(m.digest[:]) }
 
 func (m *Module) Integrity() string {
-	digest := sha256.Sum256(m.data)
-	return "sha256-" + base64.StdEncoding.EncodeToString(digest[:])
+	return "sha256-" + base64.StdEncoding.EncodeToString(m.digest[:])
 }
 
 func (m *Module) Reader() *bytes.Reader { return bytes.NewReader(m.data) }

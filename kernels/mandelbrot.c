@@ -9,25 +9,8 @@ typedef struct {
 _Static_assert(sizeof(tile_input) == 64, "input ABI size");
 _Static_assert(__builtin_offsetof(tile_input, xmin) == 32, "input ABI alignment");
 
-static _Alignas(8) uint8_t arena[64 + 2 * 64 * 64];
-static uint32_t used;
-
-uint32_t alloc(uint32_t len) {
-    if (len == 0 || len > sizeof(arena) - used) {
-        return 0;
-    }
-    uint32_t ptr = (uint32_t)(uintptr_t)(arena + used);
-    used += (len + 7) & ~7u;
-    return ptr;
-}
-
-void dealloc(uint32_t ptr, uint32_t len) {
-    uint32_t base = (uint32_t)(uintptr_t)arena;
-    if (ptr >= base && len > 0 && len <= sizeof(arena) &&
-        ptr - base <= used && used - (ptr - base) == ((len + 7) & ~7u)) {
-        used = ptr - base;
-    }
-}
+#define ARENA_SIZE (64 + 2 * 64 * 64)
+#include "arena.h"
 
 int32_t run(uint32_t input_ptr, uint32_t input_len, uint32_t output_ptr, uint32_t output_cap) {
     uint32_t base = (uint32_t)(uintptr_t)arena;

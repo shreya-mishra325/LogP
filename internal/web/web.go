@@ -14,8 +14,9 @@ var assets embed.FS
 var pages = template.Must(template.ParseFS(assets, "*.html"))
 
 type KernelAsset struct {
-	Path, Integrity string
-	BatchTiles      bool
+	Path, Integrity                     string
+	MonteCarloPath, MonteCarloIntegrity string
+	BatchTiles                          bool
 }
 
 func Page(name string, display identity.Display, kernel KernelAsset) http.HandlerFunc {

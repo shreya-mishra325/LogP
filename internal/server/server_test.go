@@ -184,3 +184,23 @@ func TestWireAssignmentsAndPNG(t *testing.T) {
 		t.Fatalf("incorrect PNG: %v", err)
 	}
 }
+
+func TestMonteCarloInput(t *testing.T) {
+	in, err := decodeInput([]byte(`{"kernel":"montecarlo.pi.v1","samples":1,"seed":0}`))
+	if err != nil || in.Kernel != workload.MonteCarloKernel || in.Seed != 0 || in.Samples != 1 {
+		t.Fatalf("invalid input: %+v %v", in, err)
+	}
+	for _, invalid := range []string{
+		`{"kernel":"montecarlo.pi.v1","samples":1}`,
+		`{"kernel":"montecarlo.pi.v1","samples":1,"seed":null}`,
+		`{"kernel":"montecarlo.pi.v1","samples":1,"seed":4294967296}`,
+		`{"kernel":"montecarlo.pi.v1","samples":0,"seed":0}`,
+		`{"kernel":"montecarlo.pi.v1","samples":100000001,"seed":1}`,
+		`{"kernel":"montecarlo.pi.v1","samples":1,"seed":1,"seed":2}`,
+		`{"kernel":"montecarlo.pi.v1","samples":1,"seed":1,"width":32}`,
+	} {
+		if _, err := decodeInput([]byte(invalid)); err == nil {
+			t.Errorf("accepted %s", invalid)
+		}
+	}
+}

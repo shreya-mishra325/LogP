@@ -35,17 +35,19 @@ var (
 )
 
 type Status struct {
-	ID           string         `json:"id"`
-	State        string         `json:"state"`
-	Input        workload.Input `json:"input"`
-	Total        int            `json:"total"`
-	Accepted     int            `json:"accepted"`
-	Retries      int            `json:"retries"`
-	Elapsed      int64          `json:"elapsed_ms"`
-	Reason       string         `json:"reason,omitempty"`
-	Placement    *Placement     `json:"placement,omitempty"`
-	LocalTiles   int            `json:"local_tiles,omitempty"`
-	BrowserTiles int            `json:"browser_tiles,omitempty"`
+	ID            string         `json:"id"`
+	State         string         `json:"state"`
+	Input         workload.Input `json:"input"`
+	Total         int            `json:"total"`
+	Accepted      int            `json:"accepted"`
+	Retries       int            `json:"retries"`
+	Elapsed       int64          `json:"elapsed_ms"`
+	Reason        string         `json:"reason,omitempty"`
+	Placement     *Placement     `json:"placement,omitempty"`
+	LocalTiles    int            `json:"local_tiles,omitempty"`
+	BrowserTiles  int            `json:"browser_tiles,omitempty"`
+	LocalRanges   int            `json:"local_ranges,omitempty"`
+	BrowserRanges int            `json:"browser_ranges,omitempty"`
 }
 
 type WorkerStatus struct {
@@ -83,6 +85,7 @@ type worker struct {
 
 type task struct {
 	rect    workload.Rect
+	samples workload.SampleRange
 	attempt int
 }
 
@@ -101,6 +104,7 @@ type job struct {
 	tasks                    []task
 	ready                    []int
 	tiles                    []workload.Tile
+	inside                   uint32
 	pendingPixels            int
 	acceptedPixels           int
 	acceptedWork             float64
@@ -203,7 +207,16 @@ func (e *Engine) Submit(ctx context.Context, in workload.Input) (Status, error) 
 	if err := in.Validate(); err != nil {
 		return Status{}, err
 	}
-	rects := in.Partition()
+	var tasks []task
+	if in.Kernel == workload.MonteCarloKernel {
+		for _, r := range in.SampleRanges() {
+			tasks = append(tasks, task{samples: r})
+		}
+	} else {
+		for _, rect := range in.Partition() {
+			tasks = append(tasks, task{rect: rect})
+		}
+	}
 	return call(ctx, e, func(s *state) (Status, error) {
 		if s.active != nil {
 			return Status{}, ErrConflict
@@ -213,12 +226,11 @@ func (e *Engine) Submit(ctx context.Context, in workload.Input) (Status, error) 
 			return Status{}, ErrCapacity
 		}
 		j := &job{
-			Status:  Status{ID: s.id(), State: "QUEUED", Input: in, Total: len(rects)},
+			Status:  Status{ID: s.id(), State: "QUEUED", Input: in, Total: len(tasks)},
 			created: s.now, deadline: s.now.Add(jobTimeout), bytes: size, pendingPixels: in.Width * in.Height,
-			tasks: make([]task, len(rects)), ready: make([]int, len(rects)),
+			tasks: tasks, ready: make([]int, len(tasks)),
 		}
-		for i, r := range rects {
-			j.tasks[i].rect = r
+		for i := range tasks {
 			j.ready[i] = i
 		}
 		s.bytes += size
@@ -269,7 +281,7 @@ func (e *Engine) Tiles(ctx context.Context, id string, cursor int) (Page, error)
 		if j == nil {
 			return Page{}, ErrMissing
 		}
-		if cursor < 0 || cursor > len(j.tiles) {
+		if j.Input.Kernel == workload.MonteCarloKernel || cursor < 0 || cursor > len(j.tiles) {
 			return Page{}, ErrConflict
 		}
 		end := min(cursor+32, len(j.tiles))
@@ -277,22 +289,23 @@ func (e *Engine) Tiles(ctx context.Context, id string, cursor int) (Page, error)
 	})
 }
 
-func (e *Engine) Result(ctx context.Context, id string) (workload.Input, []workload.Tile, error) {
-	type snapshot struct {
-		input workload.Input
-		tiles []workload.Tile
-	}
-	v, err := call(ctx, e, func(s *state) (snapshot, error) {
+type Result struct {
+	Input  workload.Input
+	Tiles  []workload.Tile
+	Inside uint32
+}
+
+func (e *Engine) Result(ctx context.Context, id string) (Result, error) {
+	return call(ctx, e, func(s *state) (Result, error) {
 		j := s.jobs[id]
 		if j == nil {
-			return snapshot{}, ErrMissing
+			return Result{}, ErrMissing
 		}
 		if j.State != "SUCCEEDED" {
-			return snapshot{}, ErrConflict
+			return Result{}, ErrConflict
 		}
-		return snapshot{j.Input, j.tiles}, nil
+		return Result{Input: j.Input, Tiles: j.tiles, Inside: j.inside}, nil
 	})
-	return v.input, v.tiles, err
 }
 
 func (e *Engine) Workers(ctx context.Context) ([]WorkerStatus, error) {
@@ -375,21 +388,19 @@ func (s *state) update(w *worker, u Update) error {
 		disposition := "stale"
 		if l != nil && l.owner == w && l.Lease == u.Lease {
 			j := s.active
-			tiles, valid := j.resultTiles(l, u.Data)
-			if u.Type == "task_error" || !valid {
+			if u.Type == "task_error" || !j.accept(l, u.Data) {
 				disposition = "invalid"
 				s.retry(l, "invalid result or worker error")
 			} else {
 				disposition = "accepted"
 				s.release(l)
-				j.tiles = append(j.tiles, tiles...)
-				j.Accepted += len(tiles)
+				j.Accepted += len(l.indices)
 				if s.adaptive(j) {
 					s.observe(j, l, u.Data)
 					if w.Local {
-						j.LocalTiles += len(tiles)
+						j.LocalTiles += len(l.indices)
 					} else {
-						j.BrowserTiles += len(tiles)
+						j.BrowserTiles += len(l.indices)
 					}
 				}
 				if j.Accepted == j.Total {
@@ -424,18 +435,39 @@ func (s *state) release(l *lease) {
 	l.owner.Active--
 }
 
-func (j *job) resultTiles(l *lease, data []byte) ([]workload.Tile, bool) {
+func (j *job) accept(l *lease, data []byte) bool {
+	if j.Input.Kernel == workload.MonteCarloKernel {
+		if len(l.indices) != 1 || len(data) != 4 {
+			return false
+		}
+		inside := binary.LittleEndian.Uint32(data)
+		if inside > j.tasks[l.indices[0]].samples.Count {
+			return false
+		}
+		j.inside += inside
+		if l.owner.Local {
+			j.LocalRanges++
+		} else {
+			j.BrowserRanges++
+		}
+		return true
+	}
+
 	var tiles []workload.Tile
 	for _, i := range l.indices {
 		r := j.tasks[i].rect
 		n := 2 * r.W * r.H
 		if len(data) < n || !workload.ValidTile(r, data[:n], j.Input.MaxIter) {
-			return nil, false
+			return false
 		}
 		tiles = append(tiles, workload.Tile{Rect: r, Data: data[:n:n]})
 		data = data[n:]
 	}
-	return tiles, len(data) == 0
+	if len(data) != 0 {
+		return false
+	}
+	j.tiles = append(j.tiles, tiles...)
+	return true
 }
 
 func (s *state) observe(j *job, l *lease, data []byte) {
@@ -628,6 +660,6 @@ func (s *state) assign(j *job, w *worker) bool {
 	w.free--
 	return s.send(w, "assign", "", protocol.Assignment{
 		Lease: l.Lease, Attempt: first.attempt, Kernel: j.Input.Kernel, KernelVersion: version,
-		Params: workload.Params{Input: j.Input, Rect: first.rect}, ExtraTiles: extra, Deadline: window.Milliseconds(),
+		Params: workload.Params{Input: j.Input, Rect: first.rect, SampleRange: first.samples}, ExtraTiles: extra, Deadline: window.Milliseconds(),
 	})
 }

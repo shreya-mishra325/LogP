@@ -55,13 +55,14 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 		fmt.Fprintf(errOut, "%s · Usage: %s %s [flags]\n", d.Name, d.CLI, cmd)
 		flags.PrintDefaults()
 	}
-	var listen, address, file, job, destination, kernelFile string
+	var listen, address, file, job, destination, kernelFile, monteCarloFile string
 	var localSlots int
 	var policy engine.Policy
 	switch cmd {
 	case "serve":
 		flags.StringVar(&listen, "listen", defaultListen, "coordinator bind address")
 		flags.StringVar(&kernelFile, "wasm-kernel", "", "path to the pinned Mandelbrot WebAssembly module")
+		flags.StringVar(&monteCarloFile, "monte-carlo-kernel", "", "path to the pinned Monte Carlo WebAssembly module")
 		flags.IntVar(&localSlots, "local-slots", 0, "coordinator WebAssembly slots (1–4, or 0 for browser-only)")
 		flags.BoolVar(&policy.Adaptive, "adaptive", false, "allow measured browser assistance on WebAssembly jobs")
 		flags.Float64Var(&policy.Margin, "hybrid-margin", 0.10, "minimum predicted fractional saving for browser assistance")
@@ -73,7 +74,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 			flags.StringVar(&job, "job", "", "job ID")
 		}
 		if cmd == "result" {
-			flags.StringVar(&destination, "out", "", "new PNG output path")
+			flags.StringVar(&destination, "out", "", "new PNG or JSON output path")
 		}
 	default:
 		return errors.New("unknown command; use --help")
@@ -95,6 +96,13 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, d identity.D
 				return fmt.Errorf("load WebAssembly kernel: %w", err)
 			}
 			cfg.Module = module
+		}
+		if monteCarloFile != "" {
+			module, err := wasm.Load(monteCarloFile)
+			if err != nil {
+				return fmt.Errorf("load Monte Carlo kernel: %w", err)
+			}
+			cfg.MonteCarlo = module
 		}
 		return serve(ctx, listen, out, errOut, d, cfg)
 	}
@@ -243,16 +251,17 @@ func request(ctx context.Context, cmd, address, file, job, destination string, o
 }
 
 func saveResult(path string, res *http.Response) error {
-	if res.Header.Get("Content-Type") != "image/png" {
-		return errors.New("expected PNG response")
+	contentType := res.Header.Get("Content-Type")
+	if contentType != "image/png" && contentType != "application/json" {
+		return errors.New("expected PNG or JSON result")
 	}
-	const maxPNG = 20 << 20
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxPNG+1))
+	const maxResult = 20 << 20
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxResult+1))
 	if err != nil {
 		return err
 	}
-	if len(data) > maxPNG {
-		return errors.New("PNG exceeds response limit")
+	if len(data) > maxResult {
+		return errors.New("result exceeds response limit")
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {

@@ -43,7 +43,7 @@ func TestLocalCancelReleasesSlot(t *testing.T) {
 	if err != nil || cancelled.State != "CANCELLED" {
 		t.Fatalf("cancel local job: %+v %v", cancelled, err)
 	}
-	if _, _, err := app.engine.Result(ctx, first.ID); !errors.Is(err, engine.ErrConflict) {
+	if _, err := app.engine.Result(ctx, first.ID); !errors.Is(err, engine.ErrConflict) {
 		t.Fatalf("cancelled job exposed output: %v", err)
 	}
 

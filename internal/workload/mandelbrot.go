@@ -2,6 +2,7 @@ package workload
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/color"
@@ -25,6 +26,21 @@ type Input struct {
 	YMin     float64 `json:"ymin"`
 	YMax     float64 `json:"ymax"`
 	TileSize int     `json:"tile_size"`
+	Samples  uint32  `json:"samples,omitempty"`
+	Seed     uint32  `json:"seed,omitempty"`
+}
+
+type jsonInput Input
+
+func (in Input) MarshalJSON() ([]byte, error) {
+	if in.Kernel == MonteCarloKernel {
+		return json.Marshal(struct {
+			Kernel  string `json:"kernel"`
+			Samples uint32 `json:"samples"`
+			Seed    uint32 `json:"seed"`
+		}{in.Kernel, in.Samples, in.Seed})
+	}
+	return json.Marshal(jsonInput(in))
 }
 
 type Rect struct {
@@ -37,6 +53,20 @@ type Rect struct {
 type Params struct {
 	Input
 	Rect
+	SampleRange
+}
+
+func (p Params) MarshalJSON() ([]byte, error) {
+	if p.Kernel == MonteCarloKernel {
+		return json.Marshal(struct {
+			Seed uint32 `json:"seed"`
+			SampleRange
+		}{p.Seed, p.SampleRange})
+	}
+	return json.Marshal(struct {
+		jsonInput
+		Rect
+	}{jsonInput(p.Input), p.Rect})
 }
 
 type Tile struct {
@@ -45,6 +75,12 @@ type Tile struct {
 }
 
 func (in Input) Validate() error {
+	if in.Kernel == MonteCarloKernel {
+		if in.Samples == 0 || in.Samples > MaxSamples {
+			return errors.New("samples must be in [1, 100000000]")
+		}
+		return nil
+	}
 	if (in.Kernel != Kernel && in.Kernel != WasmKernel) || in.Width < 1 || in.Width > 2048 || in.Height < 1 || in.Height > 2048 ||
 		in.MaxIter < 1 || in.MaxIter > 2048 || in.TileSize < 16 || in.TileSize > 64 {
 		return errors.New("unsupported kernel, dimensions, iterations or tile size")

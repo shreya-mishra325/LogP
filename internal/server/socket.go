@@ -74,8 +74,12 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 	if slices.Contains(hello.Kernels, workload.Kernel) {
 		compatible = append(compatible, workload.Kernel)
 	}
-	if s.browserWasm && slices.Contains(hello.Kernels, workload.WasmKernel) {
-		compatible = append(compatible, workload.WasmKernel)
+	if s.browserWasm {
+		for _, kernel := range s.enabledKernels {
+			if slices.Contains(hello.Kernels, kernel) {
+				compatible = append(compatible, kernel)
+			}
+		}
 	}
 	if len(compatible) == 0 {
 		_ = sendFrame(ctx, conn, protocol.Out{V: protocol.Version, Type: "error", RequestID: frame.RequestID, Payload: diagnostic("no compatible kernel")})

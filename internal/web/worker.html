@@ -7,9 +7,9 @@
 <link rel="stylesheet" href="/style.css">
 <script type="module" src="/worker.js"></script>
 </head>
-<body data-wasm-path="{{.Kernel.Path}}" data-wasm-integrity="{{.Kernel.Integrity}}" data-batch-tiles="{{.Kernel.BatchTiles}}"><main>
+<body data-wasm-path="{{.Kernel.Path}}" data-wasm-integrity="{{.Kernel.Integrity}}" data-monte-carlo-path="{{.Kernel.MonteCarloPath}}" data-monte-carlo-integrity="{{.Kernel.MonteCarloIntegrity}}" data-batch-tiles="{{.Kernel.BatchTiles}}"><main>
 <header><h1>{{.Name}} Worker</h1><p>{{.Tagline}}</p></header>
-<p>Joining lets this tab use CPU, battery and network capacity to render Mandelbrot tiles. Switching away pauses computation until you resume. Stop ends the session immediately.</p>
+<p>Joining lets this tab use CPU, battery and network capacity to render Mandelbrot tiles or estimate π. Switching away pauses computation until you resume. Stop ends the session immediately.</p>
 <label>Worker credential <input id="token" type="password" autocomplete="off" maxlength="512"></label>
 <label>Worker slots <select id="slots"></select></label>
 <label>Session limit in minutes <input id="minutes" type="number" min="1" max="60" step="1" value="15"></label>

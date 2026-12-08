@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "module": "ES2022"
+  },
+  "files": ["contracts.d.ts", "operator.ts", "worker.ts"]
+}

@@ -16,7 +16,7 @@ func TestPartitionAndReference(t *testing.T) {
 		t.Fatal(rects)
 	}
 	for _, r := range rects {
-		data := Reference(Params{in, r})
+		data := Reference(Params{Input: in, Rect: r})
 		if !ValidTile(r, data, in.MaxIter) {
 			t.Fatal("invalid tile")
 		}

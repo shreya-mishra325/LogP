@@ -111,7 +111,8 @@ func TestLeaseRecoveryAndAtomicAcceptance(t *testing.T) {
 	f.result(a, l.Lease, []byte{1, 0}, "stale")
 	f.result(b, retry.Lease, []byte{2, 0}, "accepted")
 	f.result(b, retry.Lease, []byte{3, 0}, "stale")
-	_, tiles, err := f.e.Result(f.ctx, j.ID)
+	result, err := f.e.Result(f.ctx, j.ID)
+	tiles := result.Tiles
 	if err != nil || len(tiles) != 1 || tiles[0].Data[0] != 2 {
 		t.Fatalf("accepted data changed: %v %v", tiles, err)
 	}
@@ -138,7 +139,7 @@ func TestExactExpiryAndRetryExhaustion(t *testing.T) {
 	if err != nil || v.State != "FAILED" || v.Accepted != 0 || v.Retries != 2 {
 		t.Fatalf("%+v %v", v, err)
 	}
-	if _, _, err = f.e.Result(f.ctx, j.ID); !errors.Is(err, ErrConflict) {
+	if _, err = f.e.Result(f.ctx, j.ID); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
 	}
 }
@@ -265,5 +266,46 @@ func TestDispatchRequiresMatchingKernel(t *testing.T) {
 	l := f.assign(w)
 	if l.JobID != j.ID || l.Kernel != workload.WasmKernel || l.KernelVersion != 2 {
 		t.Fatal(l)
+	}
+}
+
+func TestMonteCarloRetriesAndAggregation(t *testing.T) {
+	f := setupPolicy(t, Policy{Adaptive: true, Margin: 0.10})
+	first, err := f.e.Join(f.ctx, 1, "", WorkerOptions{BatchTiles: true}, workload.MonteCarloKernel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.take(first, "welcome")
+	second, err := f.e.Join(f.ctx, 1, "", WorkerOptions{Local: true}, workload.MonteCarloKernel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.take(second, "welcome")
+	in := workload.Input{Kernel: workload.MonteCarloKernel, Samples: workload.SamplesPerRange + 1}
+	j, err := f.e.Submit(f.ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := f.assign(first)
+	f.send(first, Update{Type: "pause"})
+	f.take(first, "cancel")
+	edge := f.assign(second)
+	if edge.Params.Start != workload.SamplesPerRange || edge.Params.Count != 1 {
+		t.Fatal(edge)
+	}
+	f.result(second, edge.Lease, []byte{2, 0, 0, 0}, "invalid")
+	retry := f.assign(second)
+	if retry.TaskID != old.TaskID || retry.Params.SampleRange != old.Params.SampleRange || retry.Attempt != 2 ||
+		len(retry.ExtraTiles) != 0 {
+		t.Fatal(retry)
+	}
+	f.result(first, old.Lease, []byte{1, 0, 0, 0}, "stale")
+	f.result(second, retry.Lease, []byte{2, 0, 0, 0}, "accepted")
+	f.result(second, retry.Lease, []byte{9, 0, 0, 0}, "stale")
+	edgeRetry := f.assign(second)
+	f.result(second, edgeRetry.Lease, []byte{1, 0, 0, 0}, "accepted")
+	got, err := f.e.Result(f.ctx, j.ID)
+	if err != nil || got.Inside != 3 || got.Input != in || len(got.Tiles) != 0 {
+		t.Fatalf("invalid aggregate: %+v %v", got, err)
 	}
 }

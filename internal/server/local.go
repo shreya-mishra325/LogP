@@ -8,30 +8,41 @@ import (
 	"browsercompute.local/runtime/internal/engine"
 	"browsercompute.local/runtime/internal/protocol"
 	"browsercompute.local/runtime/internal/wasm"
-	"browsercompute.local/runtime/internal/workload"
 )
 
-func (s *Server) startLocal(module *wasm.Module, slots int) error {
-	executor, err := wasm.NewExecutor(s.ctx, module)
-	if err != nil {
-		return err
+func (s *Server) startLocal(modules []*wasm.Module, slots int) error {
+	executors := make(map[string]*wasm.Executor, len(modules))
+	closeExecutors := func() {
+		for _, executor := range executors {
+			_ = executor.Close(context.Background())
+		}
 	}
-	session, err := s.engine.Join(s.ctx, slots, "", engine.WorkerOptions{Local: true}, workload.WasmKernel)
+	var kernels []string
+	for _, module := range modules {
+		executor, err := wasm.NewExecutor(s.ctx, module)
+		if err != nil {
+			closeExecutors()
+			return err
+		}
+		executors[module.Kernel()] = executor
+		kernels = append(kernels, module.Kernel())
+	}
+	session, err := s.engine.Join(s.ctx, slots, "", engine.WorkerOptions{Local: true}, kernels...)
 	if err != nil {
-		_ = executor.Close(context.Background())
+		closeExecutors()
 		return err
 	}
 	done := make(chan struct{})
 	s.localDone = done
 	go func() {
 		defer close(done)
-		defer executor.Close(context.Background())
-		s.runLocal(session, executor, slots)
+		defer closeExecutors()
+		s.runLocal(session, executors, slots)
 	}()
 	return nil
 }
 
-func (s *Server) runLocal(session engine.Session, executor *wasm.Executor, slots int) {
+func (s *Server) runLocal(session engine.Session, executors map[string]*wasm.Executor, slots int) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	var tasks sync.WaitGroup
 	defer func() {
@@ -75,7 +86,7 @@ func (s *Server) runLocal(session engine.Session, executor *wasm.Executor, slots
 				tasks.Add(1)
 				go func() {
 					defer tasks.Done()
-					data, err := executor.Render(attempt, p.Params)
+					data, err := executors[p.Kernel].Render(attempt, p.Params)
 					update := engine.Update{Type: "result", Lease: p.Lease, Data: data}
 					if err != nil {
 						update.Type = "task_error"

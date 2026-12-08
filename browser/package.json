@@ -1,6 +1,14 @@
 {
   "name": "runtime-browser-tests",
   "private": true,
-  "scripts": {"test": "playwright test"},
-  "devDependencies": {"@playwright/test": "1.58.2"}
+  "scripts": {
+    "build:frontend": "node build-frontend.cjs",
+    "check:frontend": "node build-frontend.cjs --check",
+    "pretest": "npm run check:frontend",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2",
+    "typescript": "5.9.3"
+  }
 }
