@@ -8,14 +8,15 @@ const path = require("node:path");
 
 const root = path.resolve(__dirname, "..");
 const binary = process.env.COORDINATOR_BINARY || path.join(root, process.platform === "win32" ? "logp.exe" : "logp");
-const artifact = path.join(root, "kernels", "mandelbrot.v2.wasm");
+const simulation = process.argv.includes("--monte-carlo");
+const artifact = path.join(root, "kernels", simulation ? "montecarlo.pi.v1.wasm" : "mandelbrot.v2.wasm");
 const operator = "baseline-only-operator";
 const worker = "baseline-only-worker";
 const reps = 10;
-const sample = require("../examples/mandelbrot-wasm.json");
+const sample = simulation ? require("../examples/montecarlo-pi.json") : require("../examples/mandelbrot-wasm.json");
 
 async function run(mode, name, input) {
-  const args = ["serve", "--listen", "127.0.0.1:0", "--wasm-kernel", artifact];
+  const args = ["serve", "--listen", "127.0.0.1:0", simulation ? "--monte-carlo-kernel" : "--wasm-kernel", artifact];
   if (mode === "local") args.push("--local-slots", "2");
   if (mode === "adaptive") args.push("--local-slots", "1", "--adaptive");
   const child = spawn(binary, args, {
@@ -68,13 +69,13 @@ async function run(mode, name, input) {
         if (["QUEUED", "RUNNING"].includes(status.state)) await delay(10);
       } while (["QUEUED", "RUNNING"].includes(status.state));
       if (status.state !== "SUCCEEDED") throw new Error(JSON.stringify(status));
-      const image = await (await api(route + "/result")).arrayBuffer();
+      const output = await (await api(route + "/result")).arrayBuffer();
       const elapsed = performance.now() - start;
-      const sha = createHash("sha256").update(new Uint8Array(image)).digest("hex");
+      const sha = createHash("sha256").update(new Uint8Array(output)).digest("hex");
       process.stdout.write([name, mode, rep, rep === 0 ? "first-job" : "repeat",
         status.elapsed_ms, elapsed.toFixed(2), status.retries, sha, websocketBytes - initialBytes,
-        status.local_tiles ?? (mode === "local" ? status.total : 0),
-        status.browser_tiles ?? (mode === "browser" ? status.total : 0),
+        status.local_tiles ?? status.local_ranges ?? (mode === "local" ? status.total : 0),
+        status.browser_tiles ?? status.browser_ranges ?? (mode === "browser" ? status.total : 0),
         status.placement?.probes ?? 0].join(",") + "\n");
     }
   } finally {
@@ -92,11 +93,15 @@ async function run(mode, name, input) {
 }
 
 (async () => {
-  process.stdout.write("workload,mode,rep,phase,coordinator_ms,submit_to_png_ms,retries,png_sha256,ws_payload_bytes,local_tiles,browser_tiles,probes\n");
-  for (const [name, input] of [
+  const outputFields = simulation ? "submit_to_json_ms,retries,json_sha256,ws_payload_bytes,local_ranges,browser_ranges"
+    : "submit_to_png_ms,retries,png_sha256,ws_payload_bytes,local_tiles,browser_tiles";
+  process.stdout.write("workload,mode,rep,phase,coordinator_ms," + outputFields + ",probes\n");
+  const cases = simulation ? [["pi-sample", sample], ["pi-large", {...sample, samples: 50000000}]] : [
     ["small", { ...sample, width: 128, height: 96 }],
     ["sample", sample],
-  ]) {
-    for (const mode of ["local", "browser", "adaptive"]) await run(mode, name, input);
+  ];
+  const modes = simulation ? ["local", "browser"] : ["local", "browser", "adaptive"];
+  for (const [name, input] of cases) {
+    for (const mode of modes) await run(mode, name, input);
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

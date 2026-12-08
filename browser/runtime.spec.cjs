@@ -7,6 +7,7 @@ const readline = require("node:readline");
 const path = require("node:path");
 
 const wasmFile = process.env.BROWSER_COMPUTE_TEST_WASM;
+const monteCarloFile = process.env.BROWSER_COMPUTE_TEST_MONTE_CARLO_WASM;
 const operator = "test-only-operator";
 const worker = "test-only-worker";
 const example = {
@@ -49,7 +50,10 @@ async function stopCoordinator(processHandle) {
 }
 
 test.beforeAll(async () => {
-  const coordinator = await startCoordinator(wasmFile ? ["--wasm-kernel", wasmFile] : []);
+  const args = [];
+  if (wasmFile) args.push("--wasm-kernel", wasmFile);
+  if (monteCarloFile) args.push("--monte-carlo-kernel", monteCarloFile);
+  const coordinator = await startCoordinator(args);
   child = coordinator.processHandle;
   origin = coordinator.address;
 });
@@ -353,5 +357,67 @@ test("a browser wasm thread packs different sized tiles in lease order", async (
     expect(bytes).toEqual([32, 0, 2, 0, 1, 0]);
   } finally {
     await context.close();
+  }
+});
+
+test("seeded pi matches local execution after a browser disconnect", async ({browser, playwright}, testInfo) => {
+  test.skip(!monteCarloFile, "requires the generated Monte Carlo module");
+  const sample = require("../examples/montecarlo-pi.json");
+  const api = await operatorAPI(playwright);
+  const first = await browser.newContext();
+  const second = await browser.newContext();
+  try {
+    const a = await openWorker(first, true);
+    const job = await submit(api, sample);
+    expect(await a.evaluate(() => [testGate.sockets, testGate.started])).toEqual([0, 0]);
+    await join(a);
+    await expect(a.locator("#active")).toHaveText("1");
+    const abandoned = await a.evaluate(() => testGate.assignments[0]);
+    expect(abandoned.params).toEqual({seed: 42, start: 0, count: 250000});
+    await first.close();
+    await expect.poll(async () => (await (await api.get(job)).json()).retries).toBe(1);
+
+    const b = await openWorker(second);
+    await join(b);
+    await expect.poll(async () => (await (await api.get(job)).json()).state).toBe("SUCCEEDED");
+    expect(await b.evaluate(id => testGate.assignments.find(a => a.task_id === id)?.attempt, abandoned.task_id)).toBe(2);
+    const report = await (await api.get(job + "/result")).json();
+    expect(report).toMatchObject({seed: 42, samples: 2000000, inside: 1571210, pi: 3.14242});
+    expect(report.confidence_95[0]).toBeLessThan(report.pi);
+    expect(report.confidence_95[1]).toBeGreaterThan(report.pi);
+    const out = testInfo.outputPath("montecarlo-pi.json");
+    await cli("result", "--job", job.split("/").at(-1), "--out", out);
+    expect(JSON.parse(await readFile(out, "utf8"))).toEqual(report);
+    await b.getByRole("button", {name: "Stop", exact: true}).click();
+
+    const dashboard = await second.newPage();
+    await dashboard.goto(origin);
+    await dashboard.getByLabel("Operator credential").fill(operator);
+    await dashboard.getByLabel("Job ID").fill(job.split("/").at(-1));
+    await dashboard.getByRole("button", {name: "Watch"}).click();
+    await expect(dashboard.locator("#simulation-result")).toBeVisible();
+    await expect(dashboard.locator("#simulation-result")).toContainText("3.142420");
+    await expect(dashboard.locator("canvas")).toBeHidden();
+    await testInfo.attach("monte-carlo-report", {
+      body: await dashboard.screenshot({fullPage: true, path: process.env.MONTE_CARLO_SCREENSHOT}),
+      contentType: "image/png",
+    });
+
+    const args = ["--local-slots", "2", "--monte-carlo-kernel", monteCarloFile];
+    if (wasmFile) args.push("--wasm-kernel", wasmFile);
+    const local = await startCoordinator(args);
+    const localAPI = await operatorAPI(playwright, local.address);
+    try {
+      const localJob = await submit(localAPI, sample);
+      await expect.poll(async () => (await (await localAPI.get(localJob)).json()).state).toBe("SUCCEEDED");
+      expect(await (await localAPI.get(localJob + "/result")).json()).toEqual(report);
+    } finally {
+      await localAPI.dispose();
+      await stopCoordinator(local.processHandle);
+    }
+  } finally {
+    await first.close();
+    await second.close();
+    await api.dispose();
   }
 });

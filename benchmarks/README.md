@@ -32,3 +32,22 @@ The [initial M2 baseline](same-host-m2.csv) records the two fixed modes before t
 All runs produced the same PNG hash for a given workload and recorded zero retries. Adaptive left the small jobs on its single local slot. The fixed-local configuration could use both slots and finished those jobs faster. The repeated adaptive sample jobs completed 298–336 tiles in the browser. In a preliminary sweep with both profiling tiles drawn from the leading edge, the adaptive sample stayed local after profiling. This result is sensitive to which tiles provide the first estimates.
 
 The timings cover this host, job input and configuration. A physical-device LAN comparison, round-robin baseline, injected network conditions, and complete measurements of network wire bytes and scheduler overhead remain open.
+
+## M4 Monte Carlo results
+
+The [raw M4 results](same-host-m4.csv) use the same Mac, toolchains, loopback connection, polling interval, warm-up procedure and two-slot budgets as the fixed M3 runs. The two workloads use seed 42 and 250,000 samples per range. The main measurement includes the final JSON download. The browser and local result hashes match for every run of each workload, with zero retries in the timed runs. Disconnect recovery is covered separately by the browser integration test.
+
+| Samples | Mode | Coordinator median / p95 (ms) | Submit-to-JSON median / p95 (ms) | Median WebSocket payload bytes |
+|---|---|---:|---:|---:|
+| 2 million | Fixed local | 13 / 14 | 23.29 / 23.95 | 0 |
+| 2 million | Fixed browser | 8 / 9 | 12.01 / 12.82 | 4,751 |
+| 50 million | Fixed local | 339.5 / 340 | 344.28 / 349.41 | 0 |
+| 50 million | Fixed browser | 217 / 223 | 222.04 / 233.63 | 119,731 |
+
+Add `--monte-carlo` to repeat this matrix after building both kernels and the coordinator.
+
+```sh
+BROWSER_CHANNEL=chrome node browser/baseline.cjs --monte-carlo > /tmp/logp-monte-carlo.csv
+```
+
+Browser and coordinator times here reflect different runtimes on the same host. Separate-machine speedup remains unmeasured.
