@@ -43,3 +43,17 @@ The existing fixed paths provide a baseline. Adaptive mode starts a local execut
 The scheduler estimates when each slot can finish pending work after its current lease. It compares the time for local slots alone with the time including browser slots. The model divides work approximately across slots, so it can be optimistic near the end of a job or when consecutive tiles have very different iteration counts. Shared PNG encoding and partitioning are outside the placement estimate. The status API reports estimated times and sample counts so operators can distinguish measurements from predictions.
 
 A browser batch has one lease and contains the original tile rectangles. Its worker runs the shared module on those rectangles in order. The coordinator commits the whole result together. A malformed or stale batch contributes no tiles, and cancellation or disconnect returns all its pending tiles to the same bounded retry path. A compatible browser receives at most eight tiles per lease and 64 KiB of decoded results. The application logs neither credentials nor tile data.
+
+## Milestone 4 seeded statistics
+
+The new job leases contiguous sample index ranges through the same engine used for image tiles. The sample index and required seed are enough to reproduce a point. A browser can disappear mid-range, and the next attempt receives the same input. The coordinator validates the count against the range and sums it only after matching the current lease. This exact integer reduction is independent of result order. The coordinator retains only the aggregate and reports an estimate with an approximate confidence interval once every range succeeds.
+
+Monte Carlo has its own pinned module because its input and output differ from Mandelbrot. Both use the same bounded allocator and WebAssembly execution path in each runtime. The Mandelbrot build still matches its original SHA-256. Local executors for both kernels share the same configured slot limit. Monte Carlo uses fixed-size pull scheduling. The Mandelbrot timing profile is specific to image work and is unavailable to numerical jobs.
+
+Two builds of the local bundle with the same toolchains matched byte for byte. The package command includes upstream notices and never contacts a publishing service. Selecting terms and publishing remain the owner's decisions. The [benchmark report](../benchmarks/README.md) records the actual same-host comparison and its limits.
+
+## Frontend toolchain
+
+The coordinator and browser share an HTTP origin, including the worker socket and pinned kernel assets. The two application pages use strict TypeScript with native browser APIs. This keeps protocol and result contracts visible in the frontend source. The coordinator still validates untrusted input at runtime.
+
+The compiler and tests use the existing development npm package. The build checks both the DOM and Dedicated Worker targets before copying emitted scripts into the Go embed directory. The JavaScript is checked in so the existing Go build and package script work from a checkout. The browser test command checks source-to-output parity. The change adds a compiler and keeps the served scripts compatible with the current script policy.

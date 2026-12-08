@@ -8,7 +8,7 @@
 
 *Every browser is a potential compute node.*
 
-> **Status: Milestone 3 prototype.** The Go coordinator assembles Mandelbrot tiles and can choose whether to involve consenting browser workers in WebAssembly jobs. LogP is a provisional name. The first measurements use a single host, and multi-device evaluation remains pending.
+> **Status: Milestone 4 prototype.** LogP renders Mandelbrot images and runs seeded Monte Carlo estimates of π on consenting browser workers, local WebAssembly slots, or both. LogP is a provisional name. The measurements use a single host, and multi-device evaluation remains pending.
 
 ## Overview
 
@@ -191,7 +191,11 @@ The demonstration and its planned extensions:
 
 The operator view polls the coordinator for real accepted tiles, retries, elapsed time and worker status. The live canvas and PNG use the same palette. Pixels reaching the iteration cap are black. Escaped pixels use RGB values `(9n, 5n, 13n) mod 256` for iteration count `n`.
 
-A second planned workload, seeded Monte Carlo simulation, will distribute deterministic sample index ranges and combine integer counts. This validates the execution abstraction beyond fractal rendering. Batch image transformation is a subsequent practical workload candidate.
+## Second workload: estimating π
+
+The Monte Carlo job gives each worker an independent range of pseudorandom points. The seed and sample index determine each point, so a retry visits exactly the same points. Workers return integer counts of hits inside a quarter circle. The coordinator adds the counts and reports an estimate of π and a 95% Wilson interval. With the example seed of 42, two million points yield **1,571,210 hits** and **π ≈ 3.14242**. [NIST Wilson interval](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm)
+
+![LogP dashboard showing a completed Monte Carlo estimate, its uncertainty interval and the accepted sample ranges](docs/montecarlo-m4.png)
 
 The completed canvas and server-reported counts below come from the Chromium integration test.
 
@@ -203,14 +207,14 @@ The completed canvas and server-reported counts below come from the Chromium int
 |---|---|
 | Coordinator, CLI, scheduler | Go, standard library, goroutines and channels |
 | Worker transport | `github.com/coder/websocket` (pinned dependency) |
-| Browser runtime | HTML, CSS, JavaScript ES modules, Dedicated Workers |
+| Browser runtime | Strict TypeScript, Go-rendered HTML, CSS, Dedicated Workers |
 | Portable kernels (M2) | Freestanding C compiled to WebAssembly with an explicit bounded ABI |
 | Local execution (M2) | wazero v1.12.0 |
 | Visualization | Canvas; embedded static assets |
 | Testing | Go tests, race detector, Playwright for browser integration |
 | Initial state | In-memory, bounded |
 
-The primary language is Go. The browser uses native web APIs. TypeScript may be introduced if justified by runtime complexity. The first milestone intentionally avoids a frontend framework or build system.
+The primary language is Go. The browser uses native web APIs, with TypeScript as a build-time check for the frontend.
 
 ## Repository structure and planned additions
 
@@ -220,7 +224,8 @@ internal/server/       HTTP API, auth, WebSocket transport
 internal/engine/       scheduler, state machine, registry, leases
 internal/protocol/     typed envelopes and validation
 internal/workload/     partitioners, reference kernels, aggregation
-internal/web/          embedded pages, worker scripts
+internal/web/          embedded pages, styles and generated JavaScript
+frontend/              TypeScript sources and browser message types
 internal/identity/     display identity and CLI label
 internal/wasm/         pinned module loader and wazero executor
 kernels/               freestanding Mandelbrot source and build script
@@ -233,7 +238,7 @@ README.md
 SPEC.md
 ```
 
-The benchmark and research directories are planned for later milestones.
+The benchmark directory contains measurements and instructions to reproduce them. The research references are listed below.
 
 ## Getting started
 
@@ -324,6 +329,52 @@ go run ./cmd/coordinator serve --wasm-kernel kernels/mandelbrot.v2.wasm --local-
 
 Join a browser worker at `/worker`, then submit `examples/mandelbrot-wasm.json`. Use the same operator credential and job ID to watch progress at `/` or through `go run ./cmd/coordinator status --job "$JOB_ID"`. Small jobs can finish entirely on the coordinator. On larger jobs the dashboard reports whether browser assistance was selected and how many tiles each side completed. Set `--hybrid-margin 0.20` to require a predicted improvement above 20%.
 
+### Run the Monte Carlo example
+
+After building the pinned modules, start the coordinator with a local slot for the numerical job.
+
+```sh
+go run ./cmd/coordinator serve --monte-carlo-kernel kernels/montecarlo.pi.v1.wasm --local-slots 1
+```
+
+Load the displayed operator credential in a second terminal as above, then submit the example.
+
+```sh
+go run ./cmd/coordinator submit --file examples/montecarlo-pi.json
+```
+
+Check the returned job ID in the dashboard or with the CLI. Once the job succeeds, save its JSON report.
+
+```sh
+JOB_ID='paste-the-returned-job-id-here'
+go run ./cmd/coordinator status --job "$JOB_ID"
+go run ./cmd/coordinator result --job "$JOB_ID" --out pi-result.json
+```
+
+For browser-only execution, omit `--local-slots 1` and join a visible Worker page. Supply both `--wasm-kernel` and `--monte-carlo-kernel` to enable both workloads on one coordinator. Monte Carlo uses fixed-size pull scheduling. Mandelbrot continues to support adaptive placement and variable batch sizes.
+
+### Build a local bundle
+
+Use the same Go and WASI SDK toolchains to reproduce the bundle. The output includes the coordinator, both pinned modules, sample jobs, quick-start instructions and dependency notices.
+
+```sh
+WASM_CLANG=/path/to/wasi-sdk-34/bin/clang sh scripts/package.sh /tmp/logp-local
+```
+
+Choose a new output directory. See [bundle usage](docs/install.md) to run the executable from that directory.
+
+### Develop the frontend
+
+Edit the TypeScript in `frontend/`. The dashboard and worker page share types for job status, leases and results. Dedicated Workers have a separate compiler configuration with worker-specific browser APIs. The pages and styles live in `internal/web/`.
+
+```sh
+npm --prefix browser ci
+npm --prefix browser run build:frontend
+npm --prefix browser run check:frontend
+```
+
+Commit the generated files in `internal/web/` with any TypeScript changes. Go embeds those files, so running or packaging the coordinator from a checkout still uses the Go build alone. The browser test command verifies that the embedded scripts match their source before running Playwright.
+
 ## Safety, privacy and resource limits
 
 - No hidden background computation, anonymous public workers, cryptomining or automatic participation.
@@ -350,7 +401,7 @@ The aim is to demonstrate real usefulness, not merely successful distribution. C
 
 Test different worker counts, mixed device capabilities, workload sizes, computation-to-transfer ratios, cold and warm module caches, latency and worker loss. Record end-to-end latency, median and p95 completion time, spread, throughput, actual network bytes, worker busy time, retry counts, recovery time and scheduling overhead. Define speedup as local baseline duration divided by policy duration. Report hardware, browser versions, topology, repetitions (target at least ten per configuration when feasible), warm-up, raw results and failures. A browser-context test on a single host demonstrates the protocol, not multi-device speedup. Compare against an optimized local implementation using the same WASM module in M3.
 
-**Current benchmark status:** same-host timings for fixed local, fixed browser and adaptive execution. Multi-device trials, the round-robin comparison and the full benchmark matrix remain open. See the [benchmark methodology and results](benchmarks/README.md).
+**Current benchmark status:** same-host timings for fixed local, fixed browser and adaptive Mandelbrot execution, plus fixed local and browser Monte Carlo execution. Multi-device trials, the round-robin comparison and the full benchmark matrix remain open. See the [benchmark methodology and results](benchmarks/README.md).
 
 ### Testing gates
 
@@ -375,14 +426,15 @@ To use a locally installed Google Chrome, set the browser channel.
 BROWSER_CHANNEL=chrome npm --prefix browser test
 ```
 
-To exercise the WebAssembly and adaptive browser paths, generate the module before running the Go tests and then select the artifact for Playwright. If the artifact is absent the Go suite skips its two module-dependent tests explicitly.
+To exercise the WebAssembly and adaptive browser paths, generate the module before running the Go tests and then select the artifact for Playwright. If the artifact is absent the Go suite skips its module-dependent tests explicitly.
 
 ```sh
 go test ./...
-BROWSER_COMPUTE_TEST_WASM="$PWD/kernels/mandelbrot.v2.wasm" npm --prefix browser test
+BROWSER_COMPUTE_TEST_WASM="$PWD/kernels/mandelbrot.v2.wasm" \
+  BROWSER_COMPUTE_TEST_MONTE_CARLO_WASM="$PWD/kernels/montecarlo.pi.v1.wasm" npm --prefix browser test
 ```
 
-The Go tests exercise lease expiry, stale and duplicate results, bounded retries, cancellation, resource caps, transport validation and PNG assembly. The Playwright suite uses two independent Chromium browser contexts and checks consent, real tile execution, disconnect recovery, the full iteration buffer, PNG pixels, the dashboard canvas and worker controls. The Go test, race, vet and build commands passed on macOS arm64 with Go 1.25.11. The M1 Playwright run passed with Node.js 24.22.0 and Chrome 158.0.8127.37 on one host. For M2, the Go test, race, vet and build commands passed on macOS arm64 with Go 1.27.4. All three WebAssembly Playwright tests passed with Node.js 24.22.0 and Chrome 158.0.8127.108 on one host. They compare the browser and local iteration buffers and PNG bytes, check compiled-module reuse after the first tile, and verify that changed module bytes are rejected. The M3 WebAssembly suite passed all five tests, including small-job local placement, bounded profiling on a larger job, and packed browser results. The Go tests, race detector, vet and build passed on the same Go 1.27.4 host. A separate physical-device LAN test is still pending. See [implementation notes](docs/decisions.md).
+The Go tests exercise lease expiry, stale and duplicate results, bounded retries, cancellation, resource caps, transport validation and PNG assembly. The Playwright suite uses two independent Chromium browser contexts and checks consent, real tile execution, disconnect recovery, the full iteration buffer, PNG pixels, the dashboard canvas and worker controls. The Go test, race, vet and build commands passed on macOS arm64 with Go 1.25.11. The M1 Playwright run passed with Node.js 24.22.0 and Chrome 158.0.8127.37 on one host. For M2, the Go test, race, vet and build commands passed on macOS arm64 with Go 1.27.4. All three WebAssembly Playwright tests passed with Node.js 24.22.0 and Chrome 158.0.8127.108 on one host. They compare the browser and local iteration buffers and PNG bytes, check compiled-module reuse after the first tile, and verify that changed module bytes are rejected. The M3 WebAssembly suite passed all five tests, including small-job local placement, bounded profiling on a larger job, and packed browser results. The Go tests, race detector, vet and build passed on the same Go 1.27.4 host. The M4 suite checks seeded counts across Chromium and wazero after a worker disconnect and verifies the numeric dashboard and CLI JSON download. A separate physical-device LAN test is still pending. See [implementation notes](docs/decisions.md).
 
 ## Roadmap
 
@@ -391,7 +443,7 @@ The Go tests exercise lease expiry, stale and duplicate results, bounded retries
 | M1 — Foundation | Go coordinator, browser JS worker pool, fixed tiles, pull scheduling, leases, real Mandelbrot output and recovery | Prototype implemented |
 | M2 — Portable execution | Approved WASM kernel, module caching, matching local executor | Prototype implemented |
 | M3 — Adaptive scheduling | Worker profiling, cost-aware local/hybrid choice, dynamic batches, comparative experiments | Prototype implemented, same-host measurements recorded |
-| M4 — Evaluation and release | Seeded Monte Carlo workload, raw benchmark data, documentation, installable release | Planned |
+| M4 — Evaluation and release | Seeded Monte Carlo workload, raw benchmark data, documentation, local bundle | Prototype implemented, multi-device evaluation and publication pending |
 
 The v0.1 target includes all four milestones. WebRTC/P2P, decentralized coordination, GPU acceleration, arbitrary-code execution, public volunteer networks, financial incentives, distributed storage and general DAG orchestration are not part of this target. They require separate design and safety decisions.
 

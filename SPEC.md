@@ -1,6 +1,6 @@
 # LogP — technical specification
 
-Status: engineering baseline for the M1–M3 prototypes. Same-host benchmark measurements are available and physical-device evaluation is pending. Working name: LogP (provisional; named after the parallel computation model, not trademark-cleared). Licence proposal: Apache-2.0; owner to approve before publishing. Primary language: Go. Tagline: Every browser is a potential compute node.
+Status: engineering baseline for the M1–M4 prototypes. Same-host benchmark measurements are available and physical-device evaluation is pending. Working name: LogP (provisional; named after the parallel computation model, not trademark-cleared). Licence proposal: Apache-2.0; owner to approve before publishing. Primary language: Go. Tagline: Every browser is a potential compute node.
 
 ## 1. Product and scope
 
@@ -33,7 +33,7 @@ Use a single goroutine owning mutable job, worker, and lease state; typed bounde
 
 ## 3. Stack and repository
 
-Go standard library (`net/http`, `context`, `encoding/json`, `image/png`, `crypto/rand`, `embed`, `testing`, `log/slog`), `github.com/coder/websocket` pinned in go.mod. Use current installed supported Go version, document it, do not invent a GitHub namespace; use provisional `browsercompute.local/runtime` module until owner provides repo URL. Plain HTML/CSS/JS ES modules for M1; no npm needed for runtime. TypeScript if later justified. Playwright dev-only for real browser tests, pinned lockfile; Go integration tests always. M2 uses freestanding C targeting `wasm32-unknown-unknown`, the browser WebAssembly API and wazero. Do not assume browser has WASI or Go wasm_exec.js compatibility with wazero. No new dependencies without explanation.
+Go standard library (`net/http`, `context`, `encoding/json`, `image/png`, `crypto/rand`, `embed`, `testing`, `log/slog`), `github.com/coder/websocket` pinned in go.mod. Use current installed supported Go version, document it, do not invent a GitHub namespace; use provisional `browsercompute.local/runtime` module until owner provides repo URL. Go templates and CSS serve the two browser pages. The browser logic uses strict TypeScript compiled to JavaScript for the page and Dedicated Worker environments. The generated scripts are checked in and embedded by Go. TypeScript and Playwright are pinned development dependencies. Go integration tests always apply. M2 uses freestanding C targeting `wasm32-unknown-unknown`, the browser WebAssembly API and wazero. Do not assume browser has WASI or Go wasm_exec.js compatibility with wazero. No new dependencies without explanation.
 
 ```text
 cmd/coordinator/          CLI entry (serve, submit, status, result, cancel)
@@ -41,7 +41,8 @@ internal/server/       HTTP, authentication, WebSocket transport
 internal/engine/       state machine, worker registry, leases, scheduling
 internal/protocol/     typed envelopes, payloads and validation
 internal/workload/     partitioners, pure reference kernels, aggregation
-internal/web/          embedded static operator and worker pages, JS worker
+internal/web/          embedded pages, CSS and generated JavaScript
+frontend/              TypeScript sources and browser message types
 internal/clock/        clock interface if needed
 examples/              job JSON and scripts
 benchmarks/            scripts, results (only measured), methodology
@@ -121,7 +122,13 @@ Work is estimated as one unit per pixel plus the escape iteration count. The coo
 
 Browser batches target about 250 ms based on the observed service rate, cap at eight fixed tiles, and keep the existing deadline. A browser advertises optional `batch_tiles: true` in `hello` to receive an optional `extra_tiles` array in `assign`. Tiles share the first tile's assignment identifier and one lease. The result concatenates tile buffers in the specified order and caps raw bytes at 64 KiB. The coordinator validates the entire batch before accepting any of it. It requeues every affected tile after a failed attempt, subject to the existing per-tile limits. Local and older browser executors continue to receive single tiles. No speculative duplicate assignments are made.
 
-M4: seeded Monte Carlo kernel, independent sample index ranges with deterministic per-index PRNG, aggregate integer counts, no floating reduction-order ambiguity. Report estimator and uncertainty. Reproducible release, README, limitations, screenshots from real running runtime.
+### M4 seeded Monte Carlo
+
+A job submits `{"kernel":"montecarlo.pi.v1","samples":2000000,"seed":42}`. The seed is a required unsigned 32-bit integer, including zero. The sample count is 1–100,000,000. The partitioner creates contiguous ranges of at most 250,000 indices starting at zero. A range assignment's `params` contains unsigned 32-bit `seed`, `start`, and `count`. Its pinned freestanding WebAssembly module uses the same allocation and entry points as Mandelbrot. ABI input is those three fields as 12 little-endian bytes at offsets 0, 4, and 8. The output is a 4-byte little-endian count of samples inside the quarter unit circle.
+
+Each sample mixes `(uint64(seed) << 32 | uint64(index)) + 0x9e3779b97f4a7c15` modulo 2⁶⁴ using the SplitMix64 mixer. The resulting high and low 31 bits are independent coordinates in the sampling model. A sample is counted when the squared integer coordinates sum to at most 2⁶². Browser and coordinator use the same module and integer operations. A retry computes the identical range, and the engine commits a count only once per logical range. An accepted count must fit the assigned range.
+
+Monte Carlo uses fixed-size pull scheduling. With both local and browser execution enabled, compatible slots can pull the same job. The adaptive timing model and batched assignments remain Mandelbrot-specific. Job status counts accepted ranges and their browser or local source. After success, `GET /api/v1/jobs/{id}/result` returns JSON with the seed, sample count, inside count, `pi = 4 × inside / samples` and the lower and upper endpoints in `confidence_95`. The endpoints are a 95% Wilson binomial interval for the hit fraction scaled by four. The operator view displays the report and the tile endpoint returns 409 for numeric jobs. [SplitMix paper](https://gee.cs.oswego.edu/dl/papers/oopsla14.pdf) and [NIST Wilson interval](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm).
 
 ## 9. UI and identity
 
@@ -132,6 +139,8 @@ Operator view: compact scientific instrument aesthetic, off-white or dark charco
 M1 gate: `go test ./...`, `go test -race ./...` (if host supports; otherwise explain), `go vet ./...`, `go build -o logp ./cmd/coordinator`; real Playwright Chromium test with two consenting browser contexts, job result matches stable reference, both workers actually receive work (test deterministic synchronization, not sleep-only); disconnect one with outstanding lease, observe requeue and successful output; separate test for stale/duplicate result, wrong lease/session, timeout with fake clock, attempt exhaustion, cancellation, auth/role/origin rejection, malformed and oversized messages, backpressure, no workers, clean shutdown, caps, no computation prior to Join, pause/stop terminates workers, hidden handling. Do not fabricate test results or silently skip failures. Browser contexts on same host prove protocol not multi-device speedup; manual LAN smoke test on actual devices required before claiming. Report command outputs and environment.
 
 M2 gate: build the pinned module and verify the fixed ABI and import-free memory bounds. Run the stable Mandelbrot fixture in Chromium and wazero, compare full iteration buffers and PNG bytes, and exercise module integrity, consent, retries and local cancellation. The physical-device M1 LAN check remains deferred.
+
+M4 gate: verify the seeded result against the Go reference and across the browser and local executor, including disconnect, retry, stale result rejection and JSON retrieval. Build the local bundle twice with the same toolchains and verify that the coordinator, kernels and bundled files match.
 
 M3/M4 experiments: same job/kernel/output and declared resource budget; local optimized multi-worker baseline, distributed round-robin, fixed pull, adaptive hybrid; separate scheduler-only synthetic simulator from measured system. Vary 1/2/4 devices where available, heterogeneous CPU, payload/compute ratio, cold/warm module, injected latency and disconnect. At least 10 repetitions per configuration if practical, record raw CSV, median/p95 and spread, end-to-end time, network bytes incl encoding, retries, worker busy time, scheduling overhead, speedup T_local/T_policy. Report warm-up, hardware/browser versions, topology, failures and regressions; no performance claims until measured. Hypothesis success if adaptive avoids obvious overhead-bound offloading and improves at least some heterogeneous scenarios; negative results acceptable.
 
